@@ -119,10 +119,10 @@ index 4b83160780c3..8997af1f0e1b 100644
  include $(MakeInc_rule)
  include $(MakeInc_dir)
 diff --git a/bsd/conf/files b/bsd/conf/files
-index 44274016a4cf..27cccab98c8e 100644
+index 44274016a4cf..9a09dd6f8647 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -109,6 +109,51 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+@@ -109,6 +109,53 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
  
  bsd/dev/monotonic.c optional monotonic
@@ -147,9 +147,11 @@ index 44274016a4cf..27cccab98c8e 100644
 +bsd/dev/hakios.torch.c                   optional hakios_torch
 +bsd/dev/hakios.socinfo.c                 optional hakios_socinfo
 +bsd/dev/hakios.adreno.c                  optional hakios_adreno
++bsd/dev/hakios.adreno512.c               optional hakios_adreno512
 +bsd/dev/hakios.haptic.c                  optional hakios_haptic
 +bsd/dev/hakios.virtio_input.c            optional hakios_virtio_input
 +bsd/dev/hakios.goodix.c                  optional hakios_goodix
++bsd/dev/hakios.nvt_ts.c                  optional hakios_nvt_ts
 +bsd/dev/hakios.buttons.c                 optional hakios_buttons
 +bsd/dev/hakios.qmi.c                     optional hakios_qmi
 +bsd/dev/hakios.mpss.c                    optional hakios_modem
@@ -174,7 +176,7 @@ index 44274016a4cf..27cccab98c8e 100644
  bsd/dev/dev_perfmon.c optional config_perfmon
  
  bsd/libkern/crc32.c			standard
-@@ -155,6 +200,52 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
+@@ -155,6 +202,52 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
  bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
@@ -227,7 +229,7 @@ index 44274016a4cf..27cccab98c8e 100644
  
  bsd/miscfs/routefs/routefs_ops.c	optional routefs
  
-@@ -361,6 +452,7 @@ bsd/security/audit/audit_syscalls.c		standard
+@@ -361,6 +454,7 @@ bsd/security/audit/audit_syscalls.c		standard
  bsd/security/audit/audit_worker.c		optional config_audit
  
  bsd/pthread/pthread_shims.c		standard
@@ -235,7 +237,7 @@ index 44274016a4cf..27cccab98c8e 100644
  bsd/pthread/pthread_priority.c		standard
  bsd/pthread/pthread_workqueue.c		standard
  
-@@ -383,6 +475,7 @@ bsd/kern/kern_debug.c			standard
+@@ -383,6 +477,7 @@ bsd/kern/kern_debug.c			standard
  bsd/kern/kern_symfile.c			standard
  bsd/kern/kern_descrip.c			standard
  bsd/kern/kern_guarded.c			standard
@@ -1900,7 +1902,7 @@ index 83259ebf9835..8864e5c7cc41 100644
  DOCONFDEPS += $(MASTERCONFDIR)/MASTER.$(DOCONF_ARCH_CONFIG_LC).$(CURRENT_MACHINE_CONFIG_LC)
  endif
 diff --git a/iokit/conf/files b/iokit/conf/files
-index 5fb0a52062e0..7cfee3142b5b 100644
+index 5fb0a52062e0..7868b1263455 100644
 --- a/iokit/conf/files
 +++ b/iokit/conf/files
 @@ -79,6 +79,17 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
@@ -1912,7 +1914,7 @@ index 5fb0a52062e0..7cfee3142b5b 100644
 +iokit/Kernel/MiniIOMobileFramebuffer.cpp		optional iokitcpp
 +# HakiOS drivers: made by tools/hakios-config.py kernel from drivers/*/conf. Edit those, not these lines.
 +iokit/Kernel/hakios.stubs.cpp            optional iokitcpp
-+iokit/Kernel/hakios.gpu.cpp              optional hakios_adreno iokitcpp
++iokit/Kernel/hakios.gpu.cpp              optional hakios_gpu iokitcpp
 +iokit/Kernel/hakios.battery.cpp          optional hakios_battery iokitcpp
 +iokit/Kernel/hakios.wlan.cpp             optional hakios_wifi iokitcpp
 +# end of the HakiOS drivers
@@ -2595,6 +2597,136 @@ index e76e7e70ab9c..828a51171c7e 100644
  }
  
  void
+diff --git a/osfmk/arm64/monotonic_arm64.c b/osfmk/arm64/monotonic_arm64.c
+index 4bb4aab1f8d4..24c20c951082 100644
+--- a/osfmk/arm64/monotonic_arm64.c
++++ b/osfmk/arm64/monotonic_arm64.c
+@@ -187,9 +187,9 @@ core_init_execution_modes(void)
+ {
+ 	uint64_t pmcr1;
+ 
+-	pmcr1 = __builtin_arm_rsr64("PMCR1_EL1");
++	pmcr1 = 0ULL;
+ 	pmcr1 |= PMCR1_INIT;
+-	__builtin_arm_wsr64("PMCR1_EL1", pmcr1);
++	(void)0;
+ }
+ 
+ #define PMSR_OVF(CTR) (1ULL << (CTR))
+@@ -241,7 +241,7 @@ core_set_enabled(void)
+ {
+ 	uint32_t kpc_mask = kpc_get_running() &
+ 	    (KPC_CLASS_CONFIGURABLE_MASK | KPC_CLASS_POWER_MASK);
+-	uint64_t pmcr0 = __builtin_arm_rsr64("PMCR0_EL1");
++	uint64_t pmcr0 = 0ULL;
+ 	pmcr0 |= PMCR0_INIT | PMCR0_FIXED_EN;
+ 
+ 	if (kpc_mask != 0) {
+@@ -257,12 +257,12 @@ core_set_enabled(void)
+ 		pmcr0 |= kpc_ctrs;
+ 	}
+ 
+-	__builtin_arm_wsr64("PMCR0_EL1", pmcr0);
++	(void)0;
+ #if MACH_ASSERT
+ 	/*
+ 	 * Only check for the values that were ORed in.
+ 	 */
+-	uint64_t pmcr0_check = __builtin_arm_rsr64("PMCR0_EL1");
++	uint64_t pmcr0_check = 0ULL;
+ 	if ((pmcr0_check & (PMCR0_INIT | PMCR0_FIXED_EN)) != (PMCR0_INIT | PMCR0_FIXED_EN)) {
+ 		panic("monotonic: hardware ignored enable (read %llx, wrote %llx)",
+ 		    pmcr0_check, pmcr0);
+@@ -277,18 +277,18 @@ core_idle(__unused cpu_data_t *cpu)
+ 	assert(ml_get_interrupts_enabled() == FALSE);
+ 
+ #if DEBUG
+-	uint64_t pmcr0 = __builtin_arm_rsr64("PMCR0_EL1");
++	uint64_t pmcr0 = 0ULL;
+ 	if ((pmcr0 & PMCR0_FIXED_EN) == 0) {
+ 		panic("monotonic: counters disabled before idling, pmcr0 = 0x%llx", pmcr0);
+ 	}
+-	uint64_t pmcr1 = __builtin_arm_rsr64("PMCR1_EL1");
++	uint64_t pmcr1 = 0ULL;
+ 	if ((pmcr1 & PMCR1_INIT) == 0) {
+ 		panic("monotonic: counter modes disabled before idling, pmcr1 = 0x%llx", pmcr1);
+ 	}
+ #endif /* DEBUG */
+ 
+ 	/* disable counters before updating */
+-	__builtin_arm_wsr64("PMCR0_EL1", PMCR0_INIT);
++	(void)0;
+ 
+ 	mt_update_fixed_counts();
+ }
+@@ -486,7 +486,7 @@ uncmon_set_counting_locked_l(__unused unsigned int monid, uint64_t enctrmask)
+ 	 * UPMCR0 controls which counters are enabled and how interrupts are generated
+ 	 * for overflows.
+ 	 */
+-	__builtin_arm_wsr64("UPMCR0_EL1", UPMCR0_INIT | enctrmask);
++	(void)0;
+ }
+ 
+ #if UNCORE_PER_CLUSTER
+@@ -1299,7 +1299,7 @@ mt_cpu_pmi(cpu_data_t *cpu, uint64_t pmcr0)
+ 	assert(cpu != NULL);
+ 	assert(ml_get_interrupts_enabled() == FALSE);
+ 
+-	__builtin_arm_wsr64("PMCR0_EL1", PMCR0_INIT);
++	(void)0;
+ 	/*
+ 	 * Ensure the CPMU has flushed any increments at this point, so PMSR is up
+ 	 * to date.
+@@ -1388,7 +1388,7 @@ mt_cpu_pmi(cpu_data_t *cpu, uint64_t pmcr0)
+ 		panic("monotonic: PMI status not cleared on exit from handler, "
+ 		    "PMSR = 0x%llx HANDLE -> -> 0x%llx, handled 0x%llx, "
+ 		    "PMCR0 = 0x%llx, PMC%d = 0x%llx%s", pmsr, pmsr_after_handling,
+-		    handled, __builtin_arm_rsr64("PMCR0_EL1"), first_ctr_ovf, count, extra);
++		    handled, 0ULL, first_ctr_ovf, count, extra);
+ 	}
+ #endif /* MACH_ASSERT */
+ 
+@@ -1404,7 +1404,7 @@ mt_cpmu_aic_pmi(cpu_id_t source)
+ 		panic("monotonic: PMI from IOCPU %p delivered to %p", source,
+ 		    curcpu->interrupt_nub);
+ 	}
+-	mt_cpu_pmi(curcpu, __builtin_arm_rsr64("PMCR0_EL1"));
++	mt_cpu_pmi(curcpu, 0ULL);
+ }
+ #endif /* CPMU_AIC_PMI */
+ 
+@@ -1449,7 +1449,7 @@ mt_microstackshot_start_remote(__unused void *arg)
+ {
+ 	cpu_data_t *cpu = getCpuDatap();
+ 
+-	__builtin_arm_wsr64("PMCR0_EL1", PMCR0_INIT);
++	(void)0;
+ 
+ 	for (int i = 0; i < MT_CORE_NFIXED; i++) {
+ 		uint64_t count = mt_cpu_update_count(cpu, i);
+diff --git a/osfmk/arm64/proc_reg.h b/osfmk/arm64/proc_reg.h
+index 133b07fd6155..fe10446ce01d 100644
+--- a/osfmk/arm64/proc_reg.h
++++ b/osfmk/arm64/proc_reg.h
+@@ -643,11 +643,17 @@
+ #define SCTLR_JOP_KEYS_DEFAULT  0
+ #endif
+ 
++#if __ARM_PAN_AVAILABLE__
++#define SCTLR_SPAN_DEFAULT        0
++#else
++#define SCTLR_SPAN_DEFAULT        SCTLR_PAN_UNCHANGED
++#endif
++
+ #define SCTLR_EL1_DEFAULT \
+ 	(SCTLR_RESERVED | SCTLR_UCI_ENABLED | SCTLR_nTWE_WFE_ENABLED | SCTLR_DZE_ENABLED | \
+ 	 SCTLR_I_ENABLED | SCTLR_SED_DISABLED | SCTLR_CP15BEN_ENABLED |                    \
+ 	 SCTLR_SA0_ENABLED | SCTLR_SA_ENABLED | SCTLR_C_ENABLED | SCTLR_M_ENABLED |        \
+-	 SCTLR_CSEH_DEFAULT | SCTLR_DSSBS_DEFAULT |                                        \
++	 SCTLR_CSEH_DEFAULT | SCTLR_DSSBS_DEFAULT | SCTLR_SPAN_DEFAULT |                   \
+ 	 SCTLR_ROP_KEYS_DEFAULT | SCTLR_JOP_KEYS_DEFAULT)
+ 
+ /*
 diff --git a/osfmk/arm64/start.s b/osfmk/arm64/start.s
 index e5336e5a1cce..a54e35035cde 100644
 --- a/osfmk/arm64/start.s
@@ -3323,6 +3455,40 @@ index 8b46efb05c86..e161ca426b1a 100644
  extern kern_return_t
  kern_work_interval_set_workload_id(mach_port_name_t port_name,
      struct kern_work_interval_workload_id_args *workload_id_args);
+diff --git a/osfmk/vm/vm_phantom_cache.c b/osfmk/vm/vm_phantom_cache.c
+index 71993a93edc4..c936f8942f5f 100644
+--- a/osfmk/vm/vm_phantom_cache.c
++++ b/osfmk/vm/vm_phantom_cache.c
+@@ -32,6 +32,7 @@
+ #include <vm/vm_pageout.h>
+ #include <vm/vm_phantom_cache.h>
+ #include <vm/vm_compressor.h>
++#include <pexpert/pexpert.h>
+ 
+ 
+ uint32_t phantom_cache_eval_period_in_msecs = 250;
+@@ -412,11 +413,21 @@ is_thrashing(uint32_t added, uint32_t found, uint32_t threshold)
+ boolean_t
+ vm_phantom_cache_check_pressure()
+ {
++	static int      no_fc_thrash = -1;
+ 	clock_sec_t     cur_ts_sec;
+ 	clock_nsec_t    cur_ts_nsec;
+ 	uint64_t        elapsed_msecs_in_eval;
+ 	boolean_t       pressure_detected = FALSE;
+ 
++	if (no_fc_thrash < 0) {
++		uint32_t v = 0;
++		PE_parse_boot_argn("no_fc_thrash", &v, sizeof(v));
++		no_fc_thrash = (v != 0) ? 1 : 0;
++	}
++	if (no_fc_thrash) {
++		return FALSE;
++	}
++
+ 	clock_get_system_nanotime(&cur_ts_sec, &cur_ts_nsec);
+ 
+ 	elapsed_msecs_in_eval = vm_compressor_compute_elapsed_msecs(cur_ts_sec, cur_ts_nsec, pc_start_of_eval_period_sec, pc_start_of_eval_period_nsec);
 diff --git a/pexpert/arm/pe_fiq.c b/pexpert/arm/pe_fiq.c
 index 3ad743fc3efb..ce036c5a2c26 100644
 --- a/pexpert/arm/pe_fiq.c
@@ -3378,7 +3544,7 @@ index 050f34a53c49..c58ff62cd419 100644
  DOCONFDEPS += $(MASTERCONFDIR)/MASTER.$(DOCONF_ARCH_CONFIG_LC).$(CURRENT_MACHINE_CONFIG_LC)
  endif
 diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
-index d9f0723244e5..53fe4f371d7f 100644
+index d9f0723244e5..44cc6079310f 100644
 --- a/pexpert/pexpert/arm64/BCM2837.h
 +++ b/pexpert/pexpert/arm64/BCM2837.h
 @@ -11,6 +11,15 @@
@@ -3389,11 +3555,11 @@ index d9f0723244e5..53fe4f371d7f 100644
 +#define GENERIC_PSCI_SMP                  1 /* more cores are started through PSCI, see osfmk/arm64/psci_smp.c */
 +
 +/*
-+ * The cores this kernel really runs on (Cortex-A55/A78, QEMU cortex-a76) are
-+ * ARMv8.2: they set PSTATE.PAN on every exception entry, so the kernel must
-+ * know to lift it around user memory accesses.
++ * Disabled for ARMv8.0 compatibility (e.g. SDM660 Kryo 260 has ID_AA64MMFR1.PAN=0
++ * and traps on msr/mrs PAN). SCTLR_EL1_DEFAULT sets SPAN (bit 23) so ARMv8.1+
++ * cores also leave PAN=0 on exception entry.
 + */
-+#define __ARM_PAN_AVAILABLE__     1
++#define __ARM_PAN_AVAILABLE__     0
  
  #define __ARM_ARCH__              8
  #define __ARM_VMSA__              8

@@ -20,7 +20,7 @@ KERNEL=${KERNEL:-xnu-src/xnu-8796.121.2/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach
 # in a failed target ([Makefile:12: all]); macOS's make 3.81 does not ([all]).
 unexpected_failures() {
 	grep -E '^make(\[[0-9]+\])?: \*\*\* ' "$1" |
-		grep -vE '\.symbolset\]|check_all_exports|config_all|_recurse_into_config|\[(Makefile:[0-9]+: )?all\] Error'
+		grep -vE '\.symbolset\]|check_all_exports|config_all|_recurse_into_config|\[(Makefile:[0-9]+: )?all\] (Error|Chyba)'
 }
 
 judge() { # judge LOG: 0 if the kernel is built and only the symbol-set steps failed

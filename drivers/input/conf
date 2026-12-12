@@ -14,6 +14,10 @@ driver GOODIX
 	help    the touch screen: a Goodix GT9916 ("Berlin-D") or a FocalTech FT3680 on SPI (touchscreen=1). The bus,
 	help    pins and supplies are the POCO X5 Pro's; another phone with one of these controllers changes those
 
+driver NVT_TS
+	file    bsd/dev/hakios.nvt_ts.c
+	help    Novatek NT36672A touchscreen over SDM660 TLMM bit-banged I2C1 (touchscreen=1), for Xiaomi Mi A2 (jasmine-sprout)
+
 driver BUTTONS
 	file    bsd/dev/hakios.buttons.c
 	help    the power and volume keys, read from the PMIC through the SPMI arbiter (buttons=1)

@@ -2,8 +2,19 @@
 # CONFIG_HAKIOS_<NAME>=y in a defconfig builds a driver into the kernel; "standard" files are always built.
 # tools/hakios-config.py reads this file; docs/drivers-config.md says what each word means and how it reaches XNU.
 
-driver ADRENO
-	file    bsd/dev/hakios.adreno.c
+driver GPU
 	file    iokit/Kernel/hakios.gpu.cpp iokitcpp
+	default n
+	help    HakiosGPU IOKit user client (Mesa / Metal interface), shared by Adreno GPU backends
+
+driver ADRENO
+	requires GPU
+	file    bsd/dev/hakios.adreno.c
 	help    the Adreno 642L of the SC7280 woken step by step (adreno=N), and HakiosGPU, the IOKit service Mesa, Metal and
 	help    the window server draw through (gpu=1, adreno_keep=1; docs/reference/metal.md). Needs the GPU's firmware from the phone (fw-gpu/)
+
+driver ADRENO512
+	requires GPU
+	default n
+	file    bsd/dev/hakios.adreno512.c
+	help    the Adreno 512 of the SDM660 (Xiaomi Mi A2, jasmine-sprout), woken step by step (adreno=N) or kept for HakiosGPU (gpu=1)

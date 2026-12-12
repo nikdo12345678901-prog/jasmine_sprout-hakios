@@ -416,6 +416,7 @@ public:
 	uint16_t *      fColumnWeight;          /* ... with fb_filter: how much of the column after it, of 256 */
 	uint32_t *      fBlendRow;              /* ... and a row of the picture blended from two (fBlendRowSize pixels) */
 	uint32_t        fBlendRowSize;
+	uint32_t *      fOutRow;                /* cacheable staging row for burst writes to WC framebuffer */
 	uint8_t *       fRecBase;
 	uint64_t        fRecSize, fRecUsed;
 	uint64_t        fFirstFrame, fRecFirst; /* when the first frame was shown, and the first recorded */
@@ -437,7 +438,7 @@ public:
 	static void presenterMain(void * self, wait_result_t result);
 	void reportFrameTimes(void);
 	void drawLayer(MiniIOSurface * s, const int32_t * src, const int32_t * dst);
-	void drawRows(const struct RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow);
+	void drawRows(const struct RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow, uint32_t * outRow);
 	static void helperMain(void * self, wait_result_t result);
 	static void beamProbeMain(void * self, wait_result_t result);
 	void beamProbe(void);
@@ -451,6 +452,7 @@ public:
 	uint64_t        fHelperGeneration;
 	unsigned        fHelpersBusy, fHelpersStarted;
 	uint32_t *      fHelperBlend[7];
+	uint32_t *      fHelperOut[7];
 	void record(MiniIOSurface * s);
 };
 
@@ -633,6 +635,10 @@ IOMobileFramebuffer::start(IOService * provider)
 	}
 	fColumn = IONewZero(uint32_t, fPanelWidth);
 	fColumnWeight = IONewZero(uint16_t, fPanelWidth);
+	fOutRow = IONew(uint32_t, fPanelWidth);
+	for (unsigned i = 0; i + 1 < fThreads; i++) {
+		fHelperOut[i] = IONew(uint32_t, fPanelWidth);
+	}
 	fDiff = gDiff != 0;
 	fDiffLeft = fDiffTop = ~0u;
 	IOLog("MiniIOMobileFramebuffer: display %ux%u on a panel of %ux%u (%u bytes per row)\n", fWidth, fHeight,
@@ -822,13 +828,14 @@ struct RowJob {
 };
 
 void
-IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow)
+IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32_t * blendRow, uint32_t * outRow)
 {
 	const uint8_t * pixels = job->pixels;
 	uint32_t stride = job->stride;
 	int32_t sx = job->sx, sy = job->sy, sw = job->sw, sh = job->sh;
 	int32_t px0 = job->px0, py0 = job->py0, px1 = job->px1, py1 = job->py1, cx0 = job->cx0, cx1 = job->cx1;
 	bool filter = job->filter;
+	const uint32_t * prevFrom = NULL;
 
 	for (int32_t y = y0; y < y1; y++) {
 		const uint32_t * from;
@@ -880,19 +887,34 @@ IOMobileFramebuffer::drawRows(const RowJob * job, int32_t y0, int32_t y1, uint32
 				}
 			}
 		}
+		uint32_t n = (uint32_t) (cx1 - cx0);
 		if (filter) {
 			const uint32_t * __restrict column = fColumn + cx0;
 			const uint16_t * __restrict weights = fColumnWeight + cx0;
-			uint32_t * __restrict out = to + cx0;
+			uint32_t * __restrict out = outRow != NULL ? outRow : to + cx0;
 
-			for (uint32_t i = 0, n = (uint32_t) (cx1 - cx0); i < n; i++) {
+			for (uint32_t i = 0; i < n; i++) {
 				uint32_t c = column[i], w = weights[i], a = from[c];
 
 				out[i] = w == 0 || a == from[c + 1] ? a : blend(a, from[c + 1], w);
 			}
+			if (outRow != NULL) {
+				memcpy(to + cx0, outRow, (size_t) n * 4);
+			}
 		} else {
-			for (int32_t x = cx0; x < cx1; x++) {
-				to[x] = from[fColumn[x]];
+			if (outRow != NULL && from == prevFrom) {
+				memcpy(to + cx0, outRow, (size_t) n * 4);
+			} else {
+				const uint32_t * __restrict column = fColumn + cx0;
+				uint32_t * __restrict out = outRow != NULL ? outRow : to + cx0;
+
+				for (uint32_t i = 0; i < n; i++) {
+					out[i] = from[column[i]];
+				}
+				if (outRow != NULL) {
+					memcpy(to + cx0, outRow, (size_t) n * 4);
+					prevFrom = from;
+				}
 			}
 		}
 	}
@@ -926,11 +948,12 @@ IOMobileFramebuffer::helperMain(void * self, wait_result_t result __unused)
 		y0 = job->ry0 + (int32_t) ((int64_t) rows * (index + 1) / fb->fThreads);
 		y1 = job->ry0 + (int32_t) ((int64_t) rows * (index + 2) / fb->fThreads);
 		blend = fb->fHelperBlend[index];
+		uint32_t * outRow = fb->fHelperOut[index];
 		fb->beamWait(job, y1);
 		{
 			uint64_t began = mach_absolute_time();
 
-			fb->drawRows(job, y0, y1, blend);
+			fb->drawRows(job, y0, y1, blend, outRow);
 			fb->beamShareDone(job, index + 1, y0, y1, began);
 		}
 		IOLockLock(fb->fHelperLock);
@@ -1186,7 +1209,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 	job.unscaled = px1 - px0 == sw && py1 - py0 == sh && px0 >= 0 && (uint32_t) px1 <= fPanelWidth;
 	job.scan = fSettling ? 0 : fBeamScan;
 	if (fThreads <= 1 || fDiff || fHelpersStarted + 1 < fThreads) {
-		drawRows(&job, job.ry0, job.ry1, fBlendRow);
+		drawRows(&job, job.ry0, job.ry1, fBlendRow, fOutRow);
 		return;
 	}
 	/* shared out: the helpers take their rows, this thread the first share, then waits for them */
@@ -1202,7 +1225,7 @@ IOMobileFramebuffer::drawLayer(MiniIOSurface * s, const int32_t * src, const int
 
 		beamWait(&job, last);
 		wrote = mach_absolute_time();
-		drawRows(&job, job.ry0, last, fBlendRow);
+		drawRows(&job, job.ry0, last, fBlendRow, fOutRow);
 		beamShareDone(&job, 0, job.ry0, last, wrote);
 		wrote = mach_absolute_time() - wrote;
 		/* (on the average, lately: one preempted now and then is no reason to give up a scan every time) */
@@ -1470,12 +1493,6 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		}
 	}
 	shown = began;
-	/* its turn has come: the swap after it may be handed over */
-	IOLockLock(fSwapLock);
-	fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
-	fSwapsWaiting--;
-	IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
-	IOLockUnlock(fSwapLock);
 	IOLockLock(fLock);
 	if (fLastFrame != 0) {
 		absolutetime_to_nanoseconds(began - fLastFrame, &nanos);
@@ -1626,6 +1643,12 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		fStatSince = 0;
 	}
 	IOLockUnlock(fLock);
+	/* the pixels are on the panel now: the swap after it may be handed over */
+	IOLockLock(fSwapLock);
+	fSwapFirst = (fSwapFirst + 1) % SWAP_QUEUE;
+	fSwapsWaiting--;
+	IOLockWakeup(fSwapLock, &fSwapsWaiting, true);
+	IOLockUnlock(fSwapLock);
 }
 
 /* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */

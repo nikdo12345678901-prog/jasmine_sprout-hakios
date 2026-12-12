@@ -351,11 +351,30 @@ write_logs(const char *klog, uint64_t klog_len)
 
 	compose_logs(klog, klog_len);
 	if (bio == NULL) {
-		/* No log partition (QEMU): echo the returned kernel log on the console instead. */
+		/* No log partition (QEMU/U-Boot): echo printable text from the kernel log on the console. */
 		if (klog != NULL) {
-			print("\n== KERNEL LOG ==\n");
+			print("\n== KERNEL LOG (%d bytes) ==\n", klog_len);
+			uint64_t skip_bin = 0;
+			uint64_t start_tail = klog_len > 16384 ? klog_len - 12288 : 0;
+			uint64_t head_end = klog_len > 16384 ? 4096 : klog_len;
 			for (uint64_t i = 0; i < klog_len; i++) {
-				put_char(klog[i]);
+				if (klog_len > 16384 && i == head_end) {
+					print("\n[... %d bytes omitted; showing tail ...]\n", start_tail - head_end);
+					i = start_tail;
+				}
+				unsigned char ch = (unsigned char)klog[i];
+				if (ch == '\n' || ch == '\t' || (ch >= 0x20 && ch <= 0x7e)) {
+					if (skip_bin >= 16) {
+						print("[... %d binary bytes omitted ...]\n", skip_bin);
+					}
+					skip_bin = 0;
+					put_char((char)ch);
+				} else if (ch != '\r' && ch != 0) {
+					skip_bin++;
+				}
+			}
+			if (skip_bin >= 16) {
+				print("[... %d binary bytes omitted ...]\n", skip_bin);
 			}
 			print("\n== END OF LOG ==\n");
 		}
@@ -561,6 +580,7 @@ struct platform {
 	int core_shift;                  /* ... in this bit of MPIDR: the phone numbers them in the second affinity field */
 	uint32_t timeout_scale;          /* a kernel on several cores gets this much longer to wait for a lock, 0: as it is */
 	uint32_t small_cores;            /* a bit for each of the slower cores, by number: "small-core" in the device tree */
+	uint32_t vtimer_intid;           /* EL1 virtual timer PPI INTID (27 standard, 19 on SDM660) */
 };
 
 static const struct platform platform_qemu_virt = {
@@ -574,6 +594,33 @@ static const struct platform platform_qemu_virt = {
 	 */
 	.timeout_scale = 20,
 };
+
+static const struct platform platform_jasmine_sprout = {
+	.name = "jasmine-sprout", .io_base = 0x00400000, .io_size = 0x3FC00000,
+	.gic_dist = 0x17A00000, .gic_redist = 0x17B00000, .uart = 0, .log_other_cpu = 1,
+	.cores = 8, .core_shift = 0,
+	.small_cores = 0x0f,
+	.vtimer_intid = 19,
+};
+
+static uint64_t
+plat_core_mpidr(const struct platform *plat, int core)
+{
+	if (plat == &platform_jasmine_sprout) {
+		/* SDM660: Cluster 0 (Silver A53) = 0x000..0x003, Cluster 1 (Gold A73) = 0x100..0x103 */
+		return (((uint64_t)(core >> 2)) << 8) | (uint64_t)(core & 3);
+	}
+	return (uint64_t)core << plat->core_shift;
+}
+
+static int
+plat_mpidr_to_core(const struct platform *plat, uint64_t mpidr)
+{
+	if (plat == &platform_jasmine_sprout) {
+		return (int)(((mpidr >> 8) & 1) * 4 + (mpidr & 3));
+	}
+	return (int)(mpidr >> plat->core_shift);
+}
 
 static const struct platform platform_redwood = {
 	/* io_base must be non-zero: XNU treats a zero SoC base as "no SoC" and skips clock setup. */
@@ -595,7 +642,13 @@ reboot(void)
 {
 	hc_take_back("before the reset");
 	flush_log();
-	ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
+	if (ST && ST->con_out) {
+		log_buf[log_len < sizeof(log_buf) ? log_len : sizeof(log_buf) - 1] = 0;
+		for (const char *q = log_buf; *q; q++) {
+			char16 w[3] = { *q == '\n' ? (char16)'\r' : (char16)*q, *q == '\n' ? (char16)'\n' : 0, 0 };
+			ST->con_out->output_string(ST->con_out, w);
+		}
+	}
 	for (;;) {
 	}
 }
@@ -654,10 +707,16 @@ __asm__ (
         "  mrs x9, mdscr_el1\n     str x9, [x10, #320]\n"
         "  mrs x9, s3_3_c4_c4_0\n          str x9, [x10, #328]\n"
         "  mrs x9, s3_3_c4_c4_1\n          str x9, [x10, #336]\n"
-        /* GICv3 CPU interface: the kernel reprograms it for its own interrupts */
+        /* GICv3 CPU interface (only when ID_AA64PFR0.GIC != 0 and ICC_SRE_EL1.SRE == 1) */
+        "  mrs x9, id_aa64pfr0_el1\n"
+        "  ubfx x9, x9, #24, #4\n"
+        "  cbz x9, 2f\n"
+        "  mrs x9, s3_0_c12_c12_5\n"     /* ICC_SRE_EL1 */
+        "  tbz x9, #0, 2f\n"
         "  mrs x9, icc_pmr_el1\n     str x9, [x10, #344]\n"
         "  mrs x9, icc_igrpen1_el1\n str x9, [x10, #352]\n"
         "  mrs x9, icc_bpr1_el1\n    str x9, [x10, #360]\n"
+        "2:\n"
         "  mrs x9, spsel\n"
         "  cbz x9, 1f\n"                  /* SP_EL0 is only accessible while running on SP_EL1 */
         "  mrs x9, sp_el0\n        str x9, [x10, #304]\n"
@@ -677,9 +736,19 @@ __asm__ (
         "  msr daifset, #0xf\n"
         /* PSTATE bits the kernel may have left set. PAN in particular is fatal:
          * UEFI maps its memory as EL0-accessible, so with PAN every data access
-         * (including the exception handler's own stack push) faults. */
+         * (including the exception handler's own stack push) faults.
+         * Guard both on feature registers: ARMv8.0 CPUs (e.g. SDM660 Kryo 260)
+         * do not implement PAN or UAO and trap on those MSRs. */
+        "  mrs x9, id_aa64mmfr1_el1\n"
+        "  ubfx x9, x9, #20, #4\n"
+        "  cbz x9, 10f\n"
         "  .inst 0xd500409f\n"          /* msr PAN, #0 */
+        "10:\n"
+        "  mrs x9, s3_0_c0_c7_2\n"      /* id_aa64mmfr2_el1 */
+        "  ubfx x9, x9, #4, #4\n"
+        "  cbz x9, 11f\n"
         "  .inst 0xd500407f\n"          /* msr UAO, #0 */
+        "11:\n"
         "  mrs x9, sctlr_el1\n"
         "  bic x9, x9, #0x1\n"
         "  bic x9, x9, #0x4\n"
@@ -714,9 +783,15 @@ __asm__ (
         "  ldr x9, [x10, #296]\n msr tpidrro_el0, x9\n"
         "  ldr x9, [x10, #312]\n msr contextidr_el1, x9\n"
         "  ldr x9, [x10, #320]\n msr mdscr_el1, x9\n"
+        "  mrs x9, id_aa64pfr0_el1\n"
+        "  ubfx x9, x9, #24, #4\n"
+        "  cbz x9, 3f\n"
+        "  mrs x9, s3_0_c12_c12_5\n"     /* ICC_SRE_EL1 */
+        "  tbz x9, #0, 3f\n"
         "  ldr x9, [x10, #344]\n msr icc_pmr_el1, x9\n"
         "  ldr x9, [x10, #360]\n msr icc_bpr1_el1, x9\n"
         "  ldr x9, [x10, #352]\n msr icc_igrpen1_el1, x9\n"
+        "3:\n"
         "  ldr x9, [x10, #328]\n msr s3_3_c4_c4_0, x9\n"
         "  ldr x9, [x10, #336]\n msr s3_3_c4_c4_1, x9\n"
         "  ldr x9, [x10, #104]\n msr cntkctl_el1, x9\n"
@@ -850,8 +925,16 @@ __asm__ (
         ".globl other_cpu_return_stub\n"
         "other_cpu_return_stub:\n"              /* x0..x7 as for loader_return_stub */
         "  msr daifset, #0xf\n"
+        "  mrs x9, id_aa64mmfr1_el1\n"
+        "  ubfx x9, x9, #20, #4\n"
+        "  cbz x9, 12f\n"
         "  .inst 0xd500409f\n"                  /* msr PAN, #0 */
+        "12:\n"
+        "  mrs x9, s3_0_c0_c7_2\n"              /* id_aa64mmfr2_el1 */
+        "  ubfx x9, x9, #4, #4\n"
+        "  cbz x9, 13f\n"
         "  .inst 0xd500407f\n"                  /* msr UAO, #0 */
+        "13:\n"
         "  mrs x9, sctlr_el1\n"
         "  bic x9, x9, #0x1\n"
         "  bic x9, x9, #0x4\n"
@@ -2337,6 +2420,23 @@ run_on_other_cpu(uint64_t mpidr, uint64_t entry, uint64_t boot_args_pa, const st
 	clean_dcache((uint64_t)(uintptr_t)&other_cpu_entry, (uint64_t)(uintptr_t)&other_cpu_entry + 0x1000);
 	clean_dcache((uint64_t)(uintptr_t)loader_ctx, (uint64_t)(uintptr_t)loader_ctx + sizeof(loader_ctx));
 
+	/* On ARM GIC-500 (e.g. SDM660), enable GICD ARE_NS + ENABLE_G1NS before PSCI_CPU_ON
+	 * so TZ initializes the waking core's redistributor for Non-Secure Group 1 interrupts. */
+	if (PLAT->gic_dist != 0) {
+		volatile uint32_t *gicd_ctlr = (volatile uint32_t *)(uintptr_t)PLAT->gic_dist;
+		uint32_t ctlr = *gicd_ctlr;
+		if ((ctlr & (1u << 4)) == 0) {
+			*gicd_ctlr = ctlr | (1u << 4);
+			while (*gicd_ctlr & (1u << 31)) {}
+			ctlr = *gicd_ctlr;
+		}
+		if ((ctlr & (1u << 1)) == 0) {
+			*gicd_ctlr = ctlr | (1u << 4) | (1u << 1);
+			while (*gicd_ctlr & (1u << 31)) {}
+		}
+		print("gicd pre-enable ctlr=%x\n", (uint64_t)*gicd_ctlr);
+	}
+
 	/* the last argument arrives in that core's x0 */
 	status = psci_call(PSCI_CPU_ON, mpidr, (uint64_t)(uintptr_t)&other_cpu_entry, (uint64_t)(uintptr_t)&other_cpu_start);
 
@@ -2523,12 +2623,12 @@ extern char __ImageBase;
 static void EFIAPI
 exception_handler(int64_t type, uint64_t *ctx)
 {
+	screen_quiet = 0;
 	print("\nUEFI EXCEPTION type=%d elr=%x esr=%x far=%x lr=%x sp=%x spsr=%x\n", (uint64_t)type, ctx[EXC_CTX_ELR],
 	    ctx[EXC_CTX_ESR], ctx[EXC_CTX_FAR], ctx[EXC_CTX_LR], ctx[EXC_CTX_SP], ctx[EXC_CTX_SPSR]);
 	print("loader image base %x (elr offset %x)\n", (uint64_t)(uintptr_t)&__ImageBase,
 	    ctx[EXC_CTX_ELR] - (uint64_t)(uintptr_t)&__ImageBase);
 	flush_log();
-	ST->rt->reset_system(0 /* EfiResetCold */, 0, 0, NULL);
 	for (;;) {
 	}
 }
@@ -2714,8 +2814,11 @@ static char last_result[64] = "idle";
 static void
 set_result(const char *what, uint64_t a, uint64_t b)
 {
+	int saved_quiet = screen_quiet;
 	uint32_t saved = log_len;
 	uint32_t start = log_len;
+
+	screen_quiet = 1;
 	print("%s %d %x", what, a, b);
 	uint32_t n = log_len - start;
 	if (n > sizeof(last_result) - 1) {
@@ -2724,6 +2827,7 @@ set_result(const char *what, uint64_t a, uint64_t b)
 	memcpy(last_result, log_buf + start, n);
 	last_result[n] = 0;
 	log_len = saved;
+	screen_quiet = saved_quiet;
 }
 
 /* Every range of the firmware's memory map of 1 MB or more, and the total of each type. */
@@ -3014,9 +3118,13 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	block_enabled = 0;
 	for (const char *c = pi.cmdline; *c; c++) {
 		if (starts_with(c, "bootcpu=") && (c == pi.cmdline || c[-1] == ' ') && c[8] >= '0' && c[8] <= '7') {
-			kernel_mpidr = (uint64_t)(c[8] - '0') << PLAT->core_shift;
+			kernel_mpidr = plat_core_mpidr(PLAT, c[8] - '0');
 		}
-		more_cores |= (starts_with(c, "cpus=") || starts_with(c, "cpumask=")) && (c == pi.cmdline || c[-1] == ' ');
+		if ((c == pi.cmdline || c[-1] == ' ') &&
+		    ((starts_with(c, "cpus=") && !(c[5] == '1' && (c[6] == 0 || c[6] == ' '))) ||
+		     starts_with(c, "cpumask="))) {
+			more_cores = 1;
+		}
 		battery_requested |= starts_with(c, "battery=1") && (c == pi.cmdline || c[-1] == ' ') &&
 		    (c[9] == 0 || c[9] == ' ');
 		torch_requested |= starts_with(c, "torch=") && (c == pi.cmdline || c[-1] == ' ') && c[6] >= '1' && c[6] <= '9';
@@ -3361,16 +3469,20 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	 * this loader stays on while it watches is not the kernel's, nor any the firmware runs.
 	 */
 	uint64_t cpu_mpidr[8] = { kernel_mpidr };
-	int cpu_count = 1, boot_core = (int)(kernel_mpidr >> plat->core_shift);
+	int cpu_count = 1, boot_core = plat_mpidr_to_core(plat, kernel_mpidr);
 
 	if (more_cores) {
 		for (int distance = 1; distance < plat->cores; distance++) {
 			for (int side = 0; side < 2; side++) {
 				int core = side == 0 ? boot_core + distance : boot_core - distance;
-				uint64_t mpidr = (uint64_t)core << plat->core_shift;
+				uint64_t mpidr;
 				int64_t state;
 
-				if (core < 0 || core >= plat->cores || mpidr == this_mpidr) {
+				if (core < 0 || core >= plat->cores) {
+					continue;
+				}
+				mpidr = plat_core_mpidr(plat, core);
+				if (mpidr == this_mpidr) {
 					continue;
 				}
 				state = psci_call(PSCI_AFFINITY_INFO, mpidr, 0, 0);
@@ -3403,7 +3515,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		dt_prop_u64(&w, "bus-frequency", 100000000ULL);
 		dt_prop_u64(&w, "memory-frequency", 100000000ULL);
 		dt_prop_u64(&w, "peripheral-frequency", 24000000ULL);
-		if (plat->small_cores & (1u << ((cpu_mpidr[i] >> plat->core_shift) & 31))) {
+		if (plat->small_cores & (1u << (plat_mpidr_to_core(plat, cpu_mpidr[i]) & 31))) {
 			dt_prop_u32(&w, "small-core", 1);
 		}
 		dt_end(&w);
@@ -3430,6 +3542,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	dt_prop_str(&w, "compatible", "arm,gic-v3");
 	uint64_t gic_reg[4] = { plat->gic_dist - plat->io_base, 0x10000, plat->gic_redist - plat->io_base, 0x100000 };
 	dt_prop(&w, "reg", gic_reg, sizeof(gic_reg));
+	dt_prop_u32(&w, "vtimer-intid", plat->vtimer_intid ? plat->vtimer_intid : 27);
 	dt_end(&w);
 	if (plat->uart != 0) {
 		dt_begin(&w, "uart0");
@@ -3458,7 +3571,9 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 	if (kernel_mpidr != this_mpidr) {
 		print("the kernel will run on core %x (this is core %x)\n", kernel_mpidr, this_mpidr);
 	}
-	print("jumping to %x\n", entry_va + slide);
+	print("jumping to %x (boot_args=%x dt=%x mpidr=%x stub=%x)\n", entry_va + slide, ba_pa, dt_pa, kernel_mpidr,
+	    kernel_mpidr != this_mpidr ? (uint64_t)(uintptr_t)&other_cpu_return_stub :
+	    (uint64_t)(uintptr_t)&loader_return_stub);
 	flush_log();
 	screen_quiet_before_run = screen_quiet;
 	screen_quiet = 1;               /* the screen is the kernel's now; the log still takes every line */
@@ -3488,6 +3603,7 @@ run_kernel(int have_checkpoint, uint64_t checkpoint)
 		}
 		uint64_t sp_now = (uint64_t)(uintptr_t)__builtin_frame_address(0);
 		clean_dcache(sp_now - 0x2000, sp_now + 0x2000);
+		clean_dcache((uint64_t)(uintptr_t)loader_ctx, (uint64_t)(uintptr_t)loader_ctx + sizeof(loader_ctx));
 		flush_dcache(phys_base, top);
 		if (checkpoint == CHECKPOINT_SELFTEST) {
 			/* Do not enter the kernel at all: exercise only the return path. */
@@ -4331,8 +4447,12 @@ efi_main(efi_handle image, efi_system_table *st)
 	} else if (volume_payload_note != NULL) {
 		print("payload: none in memory, and %s\n", volume_payload_note);
 	}
-	print("CurrentEL=%x MIDR=%x MMFR0=%x CNTFRQ=%d image=%x\n", READ_SYSREG(CurrentEL) >> 2, READ_SYSREG(MIDR_EL1),
-	    READ_SYSREG(ID_AA64MMFR0_EL1), READ_SYSREG(CNTFRQ_EL0), (uint64_t)(uintptr_t)&__ImageBase);
+	print("CurrentEL=%x MPIDR=%x MIDR=%x CNTFRQ=%d image=%x\n", READ_SYSREG(CurrentEL) >> 2,
+	    READ_SYSREG(MPIDR_EL1), READ_SYSREG(MIDR_EL1), READ_SYSREG(CNTFRQ_EL0), (uint64_t)(uintptr_t)&__ImageBase);
+	print("PFR0=%x MMFR0=%x MMFR1=%x MMFR2=%x\n", READ_SYSREG(ID_AA64PFR0_EL1),
+	    READ_SYSREG(ID_AA64MMFR0_EL1), READ_SYSREG(ID_AA64MMFR1_EL1), READ_SYSREG(S3_0_C0_C7_2));
+	print("SCTLR=%x TCR=%x VBAR=%x CPACR=%x\n", READ_SYSREG(SCTLR_EL1),
+	    READ_SYSREG(TCR_EL1), READ_SYSREG(VBAR_EL1), READ_SYSREG(CPACR_EL1));
 
 	PLAT = &platform_qemu_virt;
 	if (EFI_ERROR(BS->locate_protocol(&gop_guid, NULL, (void **)&GOP)) || GOP->mode == NULL ||
@@ -4345,6 +4465,11 @@ efi_main(efi_handle image, efi_system_table *st)
 		SCREEN.stride = GOP->mode->info->pixels_per_scanline * 4;
 		if (SCREEN.base == 0xE1000000ULL) {
 			PLAT = &platform_redwood;
+		} else if (SCREEN.base == 0x9D400000ULL) {
+			SCREEN.width = 1080;
+			SCREEN.height = 2160;
+			SCREEN.stride = 1080 * 4;
+			PLAT = &platform_jasmine_sprout;
 		} else {
 			ramfb_phone_screen();
 		}
@@ -4356,14 +4481,37 @@ efi_main(efi_handle image, efi_system_table *st)
 	wdt_arm();
 
 	int have_payload = parse_payload(&pi, 0);
-	if (have_payload && pi.usb_mode && usb_start()) {
+	if (!have_payload) {
+		print("loader: no payload at %x\n", (uint64_t)PAYLOAD_BASE);
+		if (usb_start()) {
+			print("loader: USB started, entering fastboot command loop...\n");
+			flush_log();
+			usb_command_loop();
+		}
+		print("loader: test run completed, returning to firmware in 3s...\n");
+		uint64_t t0 = READ_SYSREG(CNTVCT_EL0);
+		while (seconds_since(t0) < 3) {
+		}
+		return 0;
+	}
+
+	if (pi.usb_mode && usb_start()) {
 		flush_log();
 		usb_command_loop();
 	}
 
-	/* One-shot mode: run the kernel that came with the image, then reset. */
-	if (have_payload) {
-		run_kernel(0, 0);
+	/* One-shot mode: run the kernel that came with the image, then return to U-Boot/firmware. */
+	run_kernel(0, 0);
+	if (PLAT == &platform_jasmine_sprout) {
+		hc_take_back("returning to firmware");
+		flush_log();
+		if (win_size != 0) {
+			BS->free_pages(win_base, win_size >> 12);
+			win_base = 0;
+			win_size = 0;
+		}
+		print("loader: done, returning to firmware\n");
+		return 0;
 	}
 	reboot();
 	return 0;

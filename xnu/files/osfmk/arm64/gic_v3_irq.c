@@ -81,6 +81,7 @@
 static vm_offset_t gicd_base, gicr_base;
 static vm_size_t   gicr_size;
 static vm_offset_t gicr_cpu_base[MAX_CPUS]; /* each processor's redistributor frame */
+static uint32_t    gic_vtimer_intid = GIC_INTID_VTIMER;
 
 /*
  * Acknowledged, not yet EOI'd; 0: none. The signal between processors is interrupt 0 and reads
@@ -310,7 +311,7 @@ gic_irq_handler(__unused void *target, __unused void *refCon, __unused void *nub
 		}
 		gic_active_iar[cpu] = iar | GIC_IAR_TAKEN;
 
-		if (intid == GIC_INTID_VTIMER) {
+		if (intid == gic_vtimer_intid) {
 			/* same sequence as the FIQ path in sleh_fiq() */
 			getCpuDatap()->cpu_decrementer = -1; /* Large */
 			rtclock_intr(TRUE);
@@ -418,7 +419,7 @@ gic_v3_irq_cpu_init(void)
 {
 	int cpu = cpu_number();
 	vm_offset_t gicr;
-	uint32_t mine = 1u << GIC_INTID_VTIMER;
+	uint32_t mine;
 
 	if (gicd_base == 0) {
 		DTEntry entry;
@@ -432,6 +433,16 @@ gic_v3_irq_cpu_init(void)
 		}
 		uint64_t const *reg = prop;
 		vm_offset_t soc_base = pe_arm_get_soc_base_phys();
+		void const *vt_prop = NULL;
+		unsigned int vt_size = 0;
+
+		if (SecureDTGetProperty(entry, "vtimer-intid", &vt_prop, &vt_size) == kSuccess &&
+		    vt_prop != NULL && vt_size >= sizeof(uint32_t)) {
+			uint32_t vt = *(uint32_t const *)vt_prop;
+			if (vt >= 16 && vt < 32) {
+				gic_vtimer_intid = vt;
+			}
+		}
 
 		simple_lock_init(&gic_spi_lock, 0);
 		gicd_base = ml_io_map(soc_base + reg[0], reg[1]);
@@ -443,6 +454,7 @@ gic_v3_irq_cpu_init(void)
 	} else if (gicr_cpu_base[cpu] != 0) {
 		return;
 	}
+	mine = 1u << gic_vtimer_intid;
 
 	/* System-register CPU interface */
 	__builtin_arm_wsr64("ICC_SRE_EL1", __builtin_arm_rsr64("ICC_SRE_EL1") | 1);
@@ -458,16 +470,20 @@ gic_v3_irq_cpu_init(void)
 		}
 	}
 
+	/* Clear any stale active/pending PPIs & SGIs before enabling our interrupts. */
+	gic_write32(gicr + GICR_ICENABLER0, 0xffffffffu);
+	while (gic_read32(gicr + 0x0000) & (1u << 3)) {
+		/* wait for GICR_CTLR.RWP */
+	}
+	gic_write32(gicr + GICR_ICACTIVER0, 0xffffffffu);
+	gic_write32(gicr + GICR_ICPENDR0, 0xffffffffu);
+
 	/*
-	 * The interrupts between processors, where there is more than one. A core that an earlier
-	 * kernel switched off in the middle of one (a return to the boot loader, started again
-	 * since) may still have it marked active, and would then never see another.
+	 * The interrupts between processors, where there is more than one.
 	 */
 	if (ml_get_cpu_count() > 1) {
 		uint32_t sgis = (1u << GIC_SGI_SIGNAL) | (1u << GIC_SGI_STOP);
 
-		gic_write32(gicr + GICR_ICACTIVER0, sgis);
-		gic_write32(gicr + GICR_ICPENDR0, sgis);        /* ... or one that it never took */
 		*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_SGI_SIGNAL)) = GIC_PRIORITY_DEFAULT;
 		*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_SGI_STOP)) = GIC_PRIORITY_DEFAULT;
 		mine |= sgis;
@@ -476,24 +492,34 @@ gic_v3_irq_cpu_init(void)
 	/* Virtual timer PPI (and those): Group 1 (IRQ), default priority, enabled */
 	gic_write32(gicr + GICR_IGROUPR0, gic_read32(gicr + GICR_IGROUPR0) | mine);
 	gic_write32(gicr + GICR_IGRPMODR0, gic_read32(gicr + GICR_IGRPMODR0) & ~mine);
-	*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(GIC_INTID_VTIMER)) = GIC_PRIORITY_DEFAULT;
+	*(volatile uint8_t *)(gicr + GICR_IPRIORITYR(gic_vtimer_intid)) = GIC_PRIORITY_DEFAULT;
 	gic_write32(gicr + GICR_ISENABLER0, mine);
 
-	/* Distributor: affinity routing, Group 1 enabled (normally already so) */
+	/*
+	 * Distributor: enable affinity routing first, wait for RWP, and only then
+	 * enable Group 1 Non-Secure. On ARM GIC-500 (e.g. SDM660) when GICD_CTLR
+	 * starts at 0, writing ARE_NS | ENABLE_G1NS in a single write only sets
+	 * ARE_NS and silently drops ENABLE_G1NS.
+	 */
 	uint32_t ctlr = gic_read32(gicd_base + GICD_CTLR);
-	if ((ctlr & (GICD_CTLR_ENABLE_G1NS | GICD_CTLR_ARE_NS)) != (GICD_CTLR_ENABLE_G1NS | GICD_CTLR_ARE_NS)) {
+	if ((ctlr & GICD_CTLR_ARE_NS) == 0) {
+		gic_write32(gicd_base + GICD_CTLR, ctlr | GICD_CTLR_ARE_NS);
+		while (gic_read32(gicd_base + GICD_CTLR) & GICD_CTLR_RWP) {
+			/* wait for ARE_NS to take effect */
+		}
+		ctlr = gic_read32(gicd_base + GICD_CTLR);
+	}
+	if ((ctlr & GICD_CTLR_ENABLE_G1NS) == 0) {
 		gic_write32(gicd_base + GICD_CTLR, ctlr | GICD_CTLR_ENABLE_G1NS | GICD_CTLR_ARE_NS);
 		while (gic_read32(gicd_base + GICD_CTLR) & GICD_CTLR_RWP) {
-			/* wait for the write to take effect */
+			/* wait for ENABLE_G1NS to take effect */
 		}
 	}
 
 	/*
-	 * CPU interface: accept all priorities, no preemption grouping, Group 1 on. And no priority
-	 * active: a core that the firmware switches off and on again need not lose that, and a
-	 * kernel that left in the middle of an interrupt without ending it would leave this one
-	 * waiting for an end that never comes.
+	 * CPU interface: accept all priorities, no preemption grouping, Group 1 on.
 	 */
+	__builtin_arm_wsr64("ICC_CTLR_EL1", 0);
 	__builtin_arm_wsr64("ICC_AP1R0_EL1", 0);
 	__builtin_arm_wsr64("ICC_PMR_EL1", 0xff);
 	__builtin_arm_wsr64("ICC_BPR1_EL1", 0);
@@ -501,8 +527,9 @@ gic_v3_irq_cpu_init(void)
 	__builtin_arm_isb(ISB_SY);
 
 	ml_install_interrupt_handler(NULL, 0, NULL, gic_irq_handler, NULL);
-	kprintf("gic: v3, distributor %p, cpu %d's redistributor %p, virtual timer on PPI %d\n",
-	    (void *)gicd_base, cpu, (void *)gicr, GIC_INTID_VTIMER);
+	kprintf("gic: v3, distributor %p (ctlr=%x), cpu %d's redistributor %p (mpidr=%llx), virtual timer on PPI %d\n",
+	    (void *)gicd_base, gic_read32(gicd_base + GICD_CTLR), cpu, (void *)gicr,
+	    __builtin_arm_rsr64("MPIDR_EL1") & 0xffffffULL, gic_vtimer_intid);
 }
 
 #endif /* GENERIC_GIC_V3_IRQ */

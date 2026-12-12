@@ -231,6 +231,10 @@ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
 		IOLockLock(gGPULock);
 		done = !hakios_gpu_ready() || gpuWait(fence, milliseconds);
 		IOLockUnlock(gGPULock);
+		/* Invalidate CPU cache for non-coherent GPUs (e.g. Adreno 512) before display reads pixels. */
+		if (done && surface->pixels() != NULL && surface->info.allocSize != 0) {
+			hakios_gpu_to_memory(surface->pixels(), surface->info.allocSize);
+		}
 	}
 	return done;
 }
@@ -1253,6 +1257,12 @@ HakiosGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 			ret = kIOReturnBusy;
 			if (patience == 0 && !(r.cpuPrep.op & MSM_PREP_NOSYNC)) {
 				waitOver(&r.cpuPrep.timeout, hakios_gpu_last());
+			}
+		} else {
+			struct gpu_buffer * b = buffer(r.cpuPrep.handle);
+
+			if (b != NULL && b->kernel != NULL && (b->surface != NULL || gGPUCached)) {
+				hakios_gpu_to_memory(b->kernel, b->size);
 			}
 		}
 		IOLockUnlock(gGPULock);

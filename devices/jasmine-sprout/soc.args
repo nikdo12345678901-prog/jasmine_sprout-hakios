@@ -1,0 +1,2 @@
+soc_mpss_mem=0x8ac00000
+soc_smem=0x86000000

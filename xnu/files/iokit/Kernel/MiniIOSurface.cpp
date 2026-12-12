@@ -77,7 +77,12 @@ enum {
 #define MINISURF_TABLE_SIZE     16384
 #define MINISURF_MAX_DIMENSION  16384
 #define MINISURF_MAX_ALLOC      (512u << 20)
+#ifdef HAKIOS_ADRENO512
+/* Adreno 512 (fdl5) requires 64-pixel (256-byte for 32-bit BGRA) linear pitch alignment for zero-copy import. */
+#define MINISURF_ROW_ALIGN      256
+#else
 #define MINISURF_ROW_ALIGN      64
+#endif
 
 #define FOURCC(a, b, c, d) ((uint32_t)(a) << 24 | (uint32_t)(b) << 16 | (uint32_t)(c) << 8 | (uint32_t)(d))
 

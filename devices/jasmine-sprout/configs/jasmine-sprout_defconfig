@@ -1,0 +1,4 @@
+# HakiOS defconfig for the Xiaomi Mi A2 (jasmine-sprout): the common kernel, the sdm660 family's facts, and this device's own.
+#include common_defconfig
+#include sdm660.config
+#include jasmine-sprout.config
