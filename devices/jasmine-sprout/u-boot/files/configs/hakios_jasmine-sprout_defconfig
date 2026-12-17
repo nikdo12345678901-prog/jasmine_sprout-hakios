@@ -30,6 +30,9 @@ CONFIG_FASTBOOT_OEM_RUN=y
 # the fastboot buffer takes a whole HKUB container: the loader and a payload of up to 63 MiB
 CONFIG_FASTBOOT_BUF_SIZE=0x8000000
 
+# Shrink U-Boot's malloc pool from the 256 MiB Snapdragon default to 32 MiB so XNU gets +224 MiB more contiguous RAM
+CONFIG_SYS_MALLOC_LEN=0x2000000
+
 # The HakiOS loader keeps U-Boot's boot services while the kernel runs and has a watchdog of its own (wdt_arm()):
 # a watchdog U-Boot started would bite the phone in the middle of a run.
 # CONFIG_WATCHDOG_AUTOSTART is not set
@@ -39,6 +42,7 @@ CONFIG_FASTBOOT_BUF_SIZE=0x8000000
 # CONFIG_EFI_CAPSULE_ON_DISK is not set
 # CONFIG_EFI_CAPSULE_FIRMWARE_RAW is not set
 # CONFIG_TOOLS_MKEFICAPSULE is not set
-CONFIG_TOOLS_LIBCRYPTO=n
+# CONFIG_TOOLS_LIBCRYPTO is not set
+# CONFIG_TOOLS_KWBIMAGE is not set
 CONFIG_FDT_SIMPLEFB=y
 CONFIG_VIDEO_DT_SIMPLEFB=y

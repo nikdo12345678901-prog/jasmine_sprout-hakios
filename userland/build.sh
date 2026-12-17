@@ -81,6 +81,7 @@
 #                    the kernel's apfs_lib has to read every volume back as the directory it was made of
 #                    (../tools/apfs/check-image.sh; the system image takes a few minutes more)
 set -e
+umask 022
 # a copy of a tree that shares its files' data: hard links (Linux), clones of the files (macOS's APFS, whose cp has no -l)
 linkcopy() { if [ "$(uname)" = Darwin ]; then cp -cRp "$1" "$2"; else cp -al "$1" "$2"; fi; }
 cd "$(dirname "$(readlink -f "$0")")"
@@ -488,6 +489,19 @@ if [ -f ../fw-wifi/wpss.mdt ]; then
 	# SHARE=1: leave it out, for an image that is going to somebody else -- it is a passphrase
 	if [ -z "$SHARE" ] && [ -f ../fw-wifi/network ]; then install -m 0600 ../fw-wifi/network root/fw/network; fi
 fi
+# SDM660 / WCN3990 Wi-Fi (jasmine-sprout, drivers/wifi/hakios.wcn3990.c): MBA + WCN3990 MDSP + BDF (plain in /fw)
+# and MPSS modem ELF segments (zlib-compressed in /fw-mpss so they fit in root.apfs without growing system.apfs past 0x96000000)
+if [ -f ../fw-wifi/mba.mbn ]; then
+	mkdir -p root/fw
+	install -m 0644 ../fw-wifi/mba.mbn root/fw/
+	[ -f ../fw-wifi/wlanmdsp.mbn ] && install -m 0644 ../fw-wifi/wlanmdsp.mbn root/fw/
+	[ -f ../fw-wifi/bdwlan.bin ] && install -m 0644 ../fw-wifi/bdwlan.bin root/fw/
+	if [ -f ../fw-wifi/modem.mdt ]; then
+		mkdir -p root/fw-mpss
+		install -m 0644 ../fw-wifi/modem.mdt ../fw-wifi/modem.b* root/fw-mpss/
+	fi
+	if [ -z "$SHARE" ] && [ -f ../fw-wifi/network ]; then install -m 0600 ../fw-wifi/network root/fw/network; fi
+fi
 # ... and the vibration motor's waveforms, the phone's /vendor/firmware/aw8697_haptic.bin, from ../fw-haptic
 # (drivers/haptic/hakios.haptic.c, haptic=3; 3.6 KB, the vendor's and not in the repository either)
 if [ -f ../fw-haptic/aw8697_haptic.bin ]; then
@@ -644,7 +658,7 @@ if [ -n "$FLASHBOOT" ] && [ -f $CACHE/dyld_shared_cache_arm64 ]; then
 fi
 
 # --- the system image -----------------------------------------------------------------------------
-if [ -f $DARWIN/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
+if [ -z "$SKIP_SYSTEM" ] && [ -f $DARWIN/system.manifest ] && [ -f $CACHE/dyld_shared_cache_arm64 ] &&
 	{ [ ! -f system.apfs ] || [ obj/stage0 -nt system.apfs ] || [ $DARWIN/system.manifest -nt system.apfs ] ||
 	  [ $DARWIN/cryptex -nt system.apfs ] || [ $DARWIN/cryptex-app -nt system.apfs ] || [ -n "$SYSTEM" ]; }; then
 	# what sysimage/select-system.py has chosen since sysimage/rootfs was extracted is not in it, and would not be

@@ -1,0 +1,39 @@
+diff --git a/arch/arm/mach-snapdragon/board.c b/arch/arm/mach-snapdragon/board.c
+index 829a0109..ae5833ab 100644
+--- a/arch/arm/mach-snapdragon/board.c
++++ b/arch/arm/mach-snapdragon/board.c
+@@ -526,6 +526,26 @@ int board_late_init(void)
+ 	phys_addr_t addr;
+ 	struct fdt_header *fdt_blob = (struct fdt_header *)gd->fdt_blob;
+ 
++#ifdef CONFIG_CMD_HAKIOS
++	/*
++	 * HakiOS boots its UEFI loader directly via `hakios load/boot` and never uses the
++	 * 330+ MiB of Linux booti/PXE/FDT scratch buffers below. Skip them (and avoid writing
++	 * an FDT copy into lower RAM where ABL's initrd/FDT may reside), and place only the
++	 * optional fastboot staging buffer in the lower <4G DRAM bank so XNU receives the full
++	 * contiguous upper RAM window.
++	 */
++	if (IS_ENABLED(CONFIG_FASTBOOT) && FASTBOOT_BUF_SIZE) {
++		addr = 0xF0000000ULL;
++		if (lmb_alloc_mem(LMB_MEM_ALLOC_MAX, SZ_2M, &addr, FASTBOOT_BUF_SIZE, LMB_NONE))
++			status |= lmb_alloc_mem(LMB_MEM_ALLOC_ANY, SZ_2M, &addr, FASTBOOT_BUF_SIZE, LMB_NONE) ? 1 : 0;
++		if (!status) {
++			status |= env_set_hex("fastboot_addr_r", addr);
++			status |= env_set_hex("loadaddr", addr);
++		}
++	}
++	(void)fdt_status;
++	(void)fdt_blob;
++#else
+ 	/* We need to be fairly conservative here as we support boards with just 1G of TOTAL RAM */
+ 	status |= !lmb_alloc(SZ_128M, &addr) ?
+ 		env_set_hex("loadaddr", addr) : 1;
+@@ -570,6 +590,7 @@ int board_late_init(void)
+ 	else
+ 		memcpy((void *)addr, (void *)gd->fdt_blob,
+ 		       fdt32_to_cpu(fdt_blob->totalsize));
++#endif
+ 
+ 	configure_env();
+ 	qcom_late_init();

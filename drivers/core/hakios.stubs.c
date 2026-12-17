@@ -45,7 +45,7 @@ void hakios_goodix_init(void) {}
 void hakios_nvt_ts_init(void) {}
 #endif
 
-#ifndef HAKIOS_BUTTONS
+#if !defined(HAKIOS_BUTTONS) && !defined(HAKIOS_SDM660_BUTTONS)
 void hakios_buttons_init(void) {}
 #endif
 
@@ -80,7 +80,7 @@ void hakios_adreno_stop(void) {}
 void hakios_adreno_minute(void) {}
 #endif
 
-#ifndef HAKIOS_WIFI
+#if !defined(HAKIOS_WIFI) && !defined(HAKIOS_WCN3990)
 void hakios_wifi_init(void) {}
 void hakios_wifi_stop(void) {}
 void hakios_wifi_quiesce(void) {}

@@ -119,10 +119,10 @@ index 4b83160780c3..8997af1f0e1b 100644
  include $(MakeInc_rule)
  include $(MakeInc_dir)
 diff --git a/bsd/conf/files b/bsd/conf/files
-index 44274016a4cf..9a09dd6f8647 100644
+index 44274016a4cf..3d091ae25cee 100644
 --- a/bsd/conf/files
 +++ b/bsd/conf/files
-@@ -109,6 +109,53 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
+@@ -109,6 +109,55 @@ bsd/dev/munge.c 			optional config_requires_u32_munging
  bsd/dev/unix_startup.c			standard
  
  bsd/dev/monotonic.c optional monotonic
@@ -153,6 +153,7 @@ index 44274016a4cf..9a09dd6f8647 100644
 +bsd/dev/hakios.goodix.c                  optional hakios_goodix
 +bsd/dev/hakios.nvt_ts.c                  optional hakios_nvt_ts
 +bsd/dev/hakios.buttons.c                 optional hakios_buttons
++bsd/dev/hakios.sdm660_buttons.c          optional hakios_sdm660_buttons
 +bsd/dev/hakios.qmi.c                     optional hakios_qmi
 +bsd/dev/hakios.mpss.c                    optional hakios_modem
 +bsd/dev/hakios.cell.c                    optional hakios_modem
@@ -172,11 +173,12 @@ index 44274016a4cf..9a09dd6f8647 100644
 +bsd/dev/hakios.lx.c                      optional hakios_wifi
 +bsd/dev/hakios.sta.c                     optional hakios_wifi
 +bsd/dev/hakios.apple80211.c              optional hakios_wifi
++bsd/dev/hakios.wcn3990.c                 optional hakios_wcn3990
 +# end of the HakiOS drivers
  bsd/dev/dev_perfmon.c optional config_perfmon
  
  bsd/libkern/crc32.c			standard
-@@ -155,6 +202,52 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
+@@ -155,6 +204,52 @@ bsd/miscfs/devfs/devfs_vfsops.c		optional devfs
  bsd/miscfs/mockfs/mockfs_fsnode.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vfsops.c	optional mockfs
  bsd/miscfs/mockfs/mockfs_vnops.c	optional mockfs
@@ -229,7 +231,7 @@ index 44274016a4cf..9a09dd6f8647 100644
  
  bsd/miscfs/routefs/routefs_ops.c	optional routefs
  
-@@ -361,6 +454,7 @@ bsd/security/audit/audit_syscalls.c		standard
+@@ -361,6 +456,7 @@ bsd/security/audit/audit_syscalls.c		standard
  bsd/security/audit/audit_worker.c		optional config_audit
  
  bsd/pthread/pthread_shims.c		standard
@@ -237,7 +239,7 @@ index 44274016a4cf..9a09dd6f8647 100644
  bsd/pthread/pthread_priority.c		standard
  bsd/pthread/pthread_workqueue.c		standard
  
-@@ -383,6 +477,7 @@ bsd/kern/kern_debug.c			standard
+@@ -383,6 +479,7 @@ bsd/kern/kern_debug.c			standard
  bsd/kern/kern_symfile.c			standard
  bsd/kern/kern_descrip.c			standard
  bsd/kern/kern_guarded.c			standard

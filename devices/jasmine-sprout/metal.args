@@ -7,5 +7,8 @@
 #   gpu_div=1                     -> Adreno 512 GFX3D RCG at GPLL0 (src=5, div=1, 600 MHz)
 #   rpm_ddr=2                     -> SDM660 GLINK-RPM / SMD-RPM bimc_clk, snoc_clk, cnoc_clk votes (optional)
 #   no_fc_thrash=1                -> prevent false filecache-thrashing jetsam kills on the md0 RAM disk
-#   fb_queue=1 fb_filter=0        -> tear/glitch-free framebuffer staging with fast nearest-neighbor scaling
-bootcpu=4 cpus=7 cpufreq=2 perf_l=102 pwr_l=90 gpu_div=1 rpm_ddr=2 no_fc_thrash=1 fb_hz=60 fb_ca_hz=120 fb_beat=1 fb_threads=3 fb_filter=0 fb_queue=1 ax_rt=1
+#   fb_threads=6 fb_queue=2       -> 6-thread row-staged copy (~1.0-1.5 ms/share) with SDM660 MDP5 beam sync (0x0c96b800)
+#   ui_lite=1                     -> Reduce Transparency & Reduce Motion (cuts Home Screen GPU submissions ~10x)
+#   buttons=1 pmic_battery=1      -> Power/Vol+/Vol- buttons + PM660 fuel gauge & USB charging over SPMI v3
+#   wifi=1                        -> Qualcomm WCN3990 SNOC Wi-Fi (MPSS QDSP6 + QMI WLFW + Linux ath10k + Apple80211/en0)
+bootcpu=4 cpus=7 cpufreq=2 perf_l=102 pwr_l=90 gpu_div=1 no_fc_thrash=1 fb_hz=60 fb_ca_hz=120 fb_beat=1 fb_threads=6 fb_filter=0 fb_queue=2 ax_rt=1 ui_lite=1 buttons=1 pmic_battery=1 wifi=1

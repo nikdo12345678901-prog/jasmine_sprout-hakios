@@ -73,11 +73,15 @@ apfs_file(int disk, const uint8_t *base, uint64_t length, const char *dir, const
 	}
 	snprintf(path, sizeof(path), "/%s/%s", dir, name);
 	lck_mtx_lock(&image_lock);
-	for (i = 0; i < sizeof(kept) / sizeof(kept[0]) && kept[i].data != NULL; i++) {
-		if (kept[i].disk == disk && strcmp(kept[i].path, path) == 0) {
+	int free_slot = -1;
+	for (i = 0; i < sizeof(kept) / sizeof(kept[0]); i++) {
+		if (kept[i].data != NULL && kept[i].disk == disk && strcmp(kept[i].path, path) == 0) {
 			*size = kept[i].size;
 			lck_mtx_unlock(&image_lock);
 			return kept[i].data;
+		}
+		if (kept[i].data == NULL && free_slot < 0) {
+			free_slot = (int)i;
 		}
 	}
 	nx = kalloc_type(struct apfs_nx, Z_WAITOK | Z_ZERO);
@@ -119,9 +123,9 @@ apfs_file(int disk, const uint8_t *base, uint64_t length, const char *dir, const
 			data = __DECONST(uint8_t *, base) + addr * nx->block_size;
 			goto out;
 		}
-		if (i == sizeof(kept) / sizeof(kept[0])) {
+		if (free_slot < 0) {
 			printf("hakios_image: %s of /dev/md%d: kept %lu files already, no room for a copy of another\n", path, disk,
-			    (unsigned long)i);
+			    (unsigned long)(sizeof(kept) / sizeof(kept[0])));
 			error = ENOSPC;
 		}
 	}
@@ -143,10 +147,10 @@ apfs_file(int disk, const uint8_t *base, uint64_t length, const char *dir, const
 	apfs_cfile_fini(&cf);
 	apfs_nx_close(nx);
 	if (error == 0) {
-		kept[i].disk = disk;
-		strlcpy(kept[i].path, path, sizeof(kept[i].path));
-		kept[i].size = fsize;
-		kept[i].data = data;            /* (last: a reader of the table sees all of it or none) */
+		kept[free_slot].disk = disk;
+		strlcpy(kept[free_slot].path, path, sizeof(kept[free_slot].path));
+		kept[free_slot].size = fsize;
+		kept[free_slot].data = data;    /* (last: a reader of the table sees all of it or none) */
 		*size = fsize;
 	} else if (data != NULL) {
 		kfree_data(data, (vm_size_t)fsize);
@@ -184,4 +188,22 @@ hakios_image_file(const char *dir, const char *name, uint64_t *size, int *disk_o
 		}
 	}
 	return NULL;
+}
+
+void
+hakios_image_release(const char *dir, const char *name)
+{
+	char path[96];
+
+	snprintf(path, sizeof(path), "/%s/%s", dir, name);
+	lck_mtx_lock(&image_lock);
+	for (uint32_t i = 0; i < sizeof(kept) / sizeof(kept[0]); i++) {
+		if (kept[i].data != NULL && strcmp(kept[i].path, path) == 0) {
+			kfree_data(kept[i].data, (vm_size_t)kept[i].size);
+			kept[i].data = NULL;
+			kept[i].size = 0;
+			kept[i].path[0] = '\0';
+		}
+	}
+	lck_mtx_unlock(&image_lock);
 }

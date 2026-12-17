@@ -21,3 +21,7 @@ driver NVT_TS
 driver BUTTONS
 	file    bsd/dev/hakios.buttons.c
 	help    the power and volume keys, read from the PMIC through the SPMI arbiter (buttons=1)
+
+driver SDM660_BUTTONS
+	file    bsd/dev/hakios.sdm660_buttons.c
+	help    Power/Volume keys and PM660 battery/charging monitor over SDM660 SPMI (buttons=1, pmic_battery=1)
