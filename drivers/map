@@ -19,6 +19,7 @@ input    bsd/dev/hakios.virtio_input.c
 storage  bsd/dev/hakios.ufs.c
 storage  bsd/dev/hakios.ufshc.c
 storage  bsd/dev/hakios.ufshc.h
+storage  bsd/dev/hakios.sdhci_msm.c
 storage  bsd/dev/hakios.sparse.c
 storage  bsd/dev/hakios.image.c
 storage  bsd/dev/hakios.apfs_check.c
@@ -34,6 +35,7 @@ camera   bsd/dev/hakios.torch.c
 haptic   bsd/dev/hakios.haptic.c
 
 audio    bsd/dev/hakios.adsp.c
+audio    bsd/dev/hakios.sdm660_audio.c
 audio    bsd/dev/hakios.audio.c
 audio    bsd/dev/hakios.sound.c
 audio    bsd/dev/hakios.speaker.c

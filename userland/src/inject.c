@@ -580,6 +580,187 @@ brightness_fixes(void)
 	method_setImplementation(method, (IMP)wait_for_als_arrival);
 }
 
+/* ---- backboardd: hardware backlight bridge (kern.hakios.backlight) ------------------------------ */
+
+static float bl_user_level = 0.5f;
+static float bl_factor = 1.0f;
+static int   bl_last_hw = -1;
+static unsigned bl_logged;
+
+static void
+bl_apply(const char *why)
+{
+	float lv = bl_user_level;
+	if (lv < 0.0f) {
+		lv = 0.0f;
+	}
+	if (lv > 1.0f) {
+		lv = 1.0f;
+	}
+	/* Perceptual gamma curve (40..4095) when awake; 0 when display factor is 0 (screen locked/asleep). */
+	int hw = (bl_factor <= 0.001f) ? 0 : (int)(40.0f + lv * lv * 4055.0f + 0.5f);
+	if (hw == bl_last_hw) {
+		return;
+	}
+	bl_last_hw = hw;
+	int rc = sysctlbyname("kern.hakios.backlight", NULL, NULL, &hw, sizeof(hw));
+	if (bl_logged < 24 || rc != 0) {
+		bl_logged++;
+		say("hakios: backlight (%s): level=%.3f factor=%.2f -> hw=%d (rc=%d)\n",
+		    why, (double)lv, (double)bl_factor, hw, rc);
+	}
+}
+
+static bool
+bl_extract_float(CFTypeRef obj, CFStringRef dict_key, float *out)
+{
+	if (obj == NULL) {
+		return false;
+	}
+	CFTypeID tid = CFGetTypeID(obj);
+	if (tid == CFNumberGetTypeID()) {
+		double d = 0.0;
+		if (CFNumberGetValue((CFNumberRef)obj, kCFNumberDoubleType, &d)) {
+			*out = (float)d;
+			return true;
+		}
+	} else if (tid == CFDictionaryGetTypeID() && dict_key != NULL) {
+		CFTypeRef v = CFDictionaryGetValue((CFDictionaryRef)obj, dict_key);
+		if (v != NULL && CFGetTypeID(v) == CFNumberGetTypeID()) {
+			double d = 0.0;
+			if (CFNumberGetValue((CFNumberRef)v, kCFNumberDoubleType, &d)) {
+				*out = (float)d;
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+static BOOL (*orig_bl_ctrl_avail)(id, SEL);
+static BOOL
+my_bl_ctrl_avail(id self, SEL sel)
+{
+	if (orig_bl_ctrl_avail != NULL) {
+		(void)orig_bl_ctrl_avail(self, sel);
+	}
+	return YES;
+}
+
+static void (*orig_bk_set_level)(id, SEL, float, id, id);
+static void
+my_bk_set_level(id self, SEL sel, float level, id reason, id options)
+{
+	if (orig_bk_set_level != NULL) {
+		orig_bk_set_level(self, sel, level, reason, options);
+	}
+	bl_user_level = level;
+	bl_apply("setBrightnessLevel");
+}
+
+static void (*orig_bk_set_disp)(id, SEL, float, BOOL);
+static void
+my_bk_set_disp(id self, SEL sel, float level, BOOL perm)
+{
+	if (orig_bk_set_disp != NULL) {
+		orig_bk_set_disp(self, sel, level, perm);
+	}
+	bl_user_level = level;
+	bl_apply("setDisplayBrightness");
+}
+
+static void
+bl_handle_prop(id prop, id key)
+{
+	if (key == NULL || CFGetTypeID((CFTypeRef)key) != CFStringGetTypeID()) {
+		return;
+	}
+	CFStringRef k = (CFStringRef)key;
+	float val = 0.0f;
+	if (CFStringCompare(k, CFSTR("DisplayBrightness"), 0) == kCFCompareEqualTo ||
+	    CFStringCompare(k, CFSTR("DisplayBrightness2"), 0) == kCFCompareEqualTo) {
+		if (bl_extract_float((CFTypeRef)prop, CFSTR("Brightness"), &val)) {
+			bl_user_level = val;
+			bl_apply("DisplayBrightness");
+		}
+	} else if (CFStringCompare(k, CFSTR("DisplayBrightnessFactor"), 0) == kCFCompareEqualTo ||
+	    CFStringCompare(k, CFSTR("DisplayBrightnessFactorWithFade"), 0) == kCFCompareEqualTo) {
+		if (bl_extract_float((CFTypeRef)prop, CFSTR("DisplayBrightnessFactor"), &val)) {
+			bl_factor = val;
+			bl_apply("DisplayBrightnessFactor");
+		}
+	}
+}
+
+static BOOL (*orig_bs_set_prop)(id, SEL, id, id);
+static BOOL
+my_bs_set_prop(id self, SEL sel, id prop, id key)
+{
+	BOOL ret = orig_bs_set_prop != NULL ? orig_bs_set_prop(self, sel, prop, key) : YES;
+	bl_handle_prop(prop, key);
+	return ret;
+}
+
+static void (*orig_bs_async_prop)(id, SEL, id, id);
+static void
+my_bs_async_prop(id self, SEL sel, id prop, id key)
+{
+	if (orig_bs_async_prop != NULL) {
+		orig_bs_async_prop(self, sel, prop, key);
+	}
+	bl_handle_prop(prop, key);
+}
+
+static void
+backlight_bridge(void)
+{
+	int cur = 0;
+	size_t sz = sizeof(cur);
+	if (sysctlbyname("kern.hakios.backlight", &cur, &sz, NULL, 0) != 0) {
+		return; /* kernel has no hardware backlight sysctl */
+	}
+	if (cur >= 40 && cur <= 4095) {
+		float norm = (float)(cur - 40) / 4055.0f;
+		/* approximate sqrt so initial level matches hardware */
+		float s = 0.5f;
+		for (int i = 0; i < 6; i++) {
+			s = 0.5f * (s + norm / s);
+		}
+		bl_user_level = s;
+		bl_last_hw = cur;
+	}
+	unsigned hooked = 0;
+	Class bk = objc_getClass("BKDisplayBrightnessController");
+	if (bk != NULL) {
+		Method m;
+		if ((m = class_getInstanceMethod(bk, sel_registerName("isBrightnessLevelControlAvailable"))) != NULL) {
+			orig_bl_ctrl_avail = (BOOL (*)(id, SEL))method_setImplementation(m, (IMP)my_bl_ctrl_avail);
+			hooked++;
+		}
+		if ((m = class_getInstanceMethod(bk, sel_registerName("setBrightnessLevel:reason:options:"))) != NULL) {
+			orig_bk_set_level = (void (*)(id, SEL, float, id, id))method_setImplementation(m, (IMP)my_bk_set_level);
+			hooked++;
+		}
+		if ((m = class_getInstanceMethod(bk, sel_registerName("setDisplayBrightness:permanently:"))) != NULL) {
+			orig_bk_set_disp = (void (*)(id, SEL, float, BOOL))method_setImplementation(m, (IMP)my_bk_set_disp);
+			hooked++;
+		}
+	}
+	Class bs = objc_getClass("BrightnessSystem");
+	if (bs != NULL) {
+		Method m;
+		if ((m = class_getInstanceMethod(bs, sel_registerName("setProperty:forKey:"))) != NULL) {
+			orig_bs_set_prop = (BOOL (*)(id, SEL, id, id))method_setImplementation(m, (IMP)my_bs_set_prop);
+			hooked++;
+		}
+		if ((m = class_getInstanceMethod(bs, sel_registerName("asyncSetProperty:forKey:"))) != NULL) {
+			orig_bs_async_prop = (void (*)(id, SEL, id, id))method_setImplementation(m, (IMP)my_bs_async_prop);
+			hooked++;
+		}
+	}
+	say("hakios: backlight bridge installed (%u hooks, hw=%d)\n", hooked, cur);
+}
+
 /* ---- backboardd: the touch screen and the buttons ---------------------------------------------- */
 
 /* IOKit's HID event system, the part that has no public header on Darwin (prototypes checked against 20F66) */
@@ -1220,6 +1401,7 @@ hakios_init(void)
 		}
 		opengl_es();
 		window_server_fixes();
+		backlight_bridge();
 		/*
 		 * brightness_fixes() is not used for now: with it backboardd no longer took our touch
 		 * screen service for its own ("still waiting for a main screen digitizer"), whether the

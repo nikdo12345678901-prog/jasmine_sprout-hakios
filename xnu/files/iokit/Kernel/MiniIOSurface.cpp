@@ -158,6 +158,48 @@ static uint32_t         gSurfacesGivenAgain;    /* for MiniIOSurfaceCost() */
 static TUNABLE(uint32_t, gSurfaceClear, "surf_clear", 1);
 /* boot-arg surf_wrap=0: surfaces around the client's pictures refused, as before methodWrapClientImage (for comparing) */
 static TUNABLE(uint32_t, gSurfaceWrap, "surf_wrap", 1);
+/* boot-arg mdp_scanout=1: allocate full-screen surfaces physically contiguous below 4 GiB for zero-copy MDP5 scanout */
+static TUNABLE(uint32_t, gMdpScanoutSurf, "mdp_scanout", 0);
+/* boot-arg mdp_direct=1: back 1080x2160 BGRA surfaces directly in SDM660's 36 MiB cont_splash carveout (zero-copy MDP5 VIG0 scanout) */
+static TUNABLE(uint32_t, gMdpDirectSurf, "mdp_direct", 0);
+#define MDP_DIRECT_SLOTS        3u
+#define MDP_DIRECT_SLOT_SIZE    0x008fc000u     /* 9,420,800 B >= 4352*2160 (9,400,320 B) */
+static const uint32_t gDirectSlotPhys[MDP_DIRECT_SLOTS] = { 0x9dd00000u, 0x9e600000u, 0x9ef00000u };
+static bool gDirectSlotUsed[MDP_DIRECT_SLOTS];
+static bool gDirectSlotZeroed[MDP_DIRECT_SLOTS];
+
+static int
+directSlotTake(uint32_t alloc, uint32_t * physOut, bool * needZero)
+{
+	if (gMdpDirectSurf == 0 || alloc > MDP_DIRECT_SLOT_SIZE || gSurfaceKeptLock == NULL) {
+		return -1;
+	}
+	int chosen = -1;
+	IOLockLock(gSurfaceKeptLock);
+	for (unsigned i = 0; i < MDP_DIRECT_SLOTS; i++) {
+		if (!gDirectSlotUsed[i]) {
+			gDirectSlotUsed[i] = true;
+			*physOut = gDirectSlotPhys[i];
+			*needZero = !gDirectSlotZeroed[i];
+			gDirectSlotZeroed[i] = true;
+			chosen = (int) i;
+			break;
+		}
+	}
+	IOLockUnlock(gSurfaceKeptLock);
+	return chosen;
+}
+
+static void
+directSlotGive(int slot)
+{
+	if (slot < 0 || (unsigned) slot >= MDP_DIRECT_SLOTS || gSurfaceKeptLock == NULL) {
+		return;
+	}
+	IOLockLock(gSurfaceKeptLock);
+	gDirectSlotUsed[slot] = false;
+	IOLockUnlock(gSurfaceKeptLock);
+}
 
 void
 MiniIOSurfaceClearKept(void)
@@ -213,6 +255,11 @@ surfaceMemory(vm_size_t bytes)
 		if (memory != NULL && !clear) {
 			bzero(memory->getBytesNoCopy(), gSurfaceClear ? bytes : PAGE_SIZE);
 		}
+	}
+	if (memory == NULL && gMdpScanoutSurf != 0 && bytes >= (8u << 20) && bytes <= (16u << 20)) {
+		memory = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
+		    kIODirectionInOut | kIOMemoryKernelUserShared | kIOMemoryPhysicallyContiguous, bytes,
+		    0x00000000fffff000ULL);
 	}
 	if (memory == NULL) {
 		memory = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryKernelUserShared, bytes,
@@ -296,6 +343,17 @@ MiniIOSurface::free(void)
 		client->complete();
 		client->release();
 		client = NULL;
+	}
+	OSSafeReleaseNULL(directMap);
+	if (directMem != NULL) {
+		directMem->complete();
+		directMem->release();
+		directMem = NULL;
+	}
+	if (directSlot >= 0) {
+		directSlotGive(directSlot);
+		directSlot = -1;
+		directPhys = 0;
 	}
 	if (memory != NULL) {
 		surfaceMemoryBack(memory);
@@ -637,8 +695,19 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 		}
 	}
 
-	s->memory = surfaceMemory((vm_size_t) PAGE_SIZE + (wrapped ? 0 : alloc));
+	s->directSlot = -1;
+	uint32_t directPa = 0;
+	bool directZero = false;
+	int dslot = -1;
+	if (wrapped == NULL && gMdpDirectSurf != 0 && width == 1080 && height == 2160 && bpe == 4 && planeCount == 0 && alloc <= MDP_DIRECT_SLOT_SIZE) {
+		dslot = directSlotTake(alloc, &directPa, &directZero);
+	}
+
+	s->memory = surfaceMemory((vm_size_t) PAGE_SIZE + ((wrapped || dslot >= 0) ? 0 : alloc));
 	if (s->memory == NULL) {
+		if (dslot >= 0) {
+			directSlotGive(dslot);
+		}
 		IOLog("MiniIOSurface: no memory for %u bytes (%u surfaces, %llu MB in use)\n", alloc, gSurfaceCount,
 		    gSurfaceBytes >> 20);
 		s->release();
@@ -648,6 +717,36 @@ surfaceCreate(OSDictionary * props, IOReturn * error)
 	s->kbase = (uint8_t *) s->memory->getBytesNoCopy();
 	s->values = OSDictionary::withCapacity(4);
 	s->kpixels = s->kbase + PAGE_SIZE;
+	if (dslot >= 0) {
+		s->directMem = IOMemoryDescriptor::withPhysicalAddress((IOPhysicalAddress) directPa, alloc, kIODirectionInOut);
+		if (s->directMem != NULL && s->directMem->prepare() == kIOReturnSuccess) {
+			s->directMap = s->directMem->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+		}
+		if (s->directMap == NULL) {
+			if (s->directMem != NULL) {
+				s->directMem->complete();
+				OSSafeReleaseNULL(s->directMem);
+			}
+			directSlotGive(dslot);
+			/* Fall back to normal allocated memory */
+			surfaceMemoryBack(s->memory);
+			s->memory = surfaceMemory((vm_size_t) PAGE_SIZE + alloc);
+			if (s->memory == NULL) {
+				s->release();
+				*error = kIOReturnNoMemory;
+				return NULL;
+			}
+			s->kbase = (uint8_t *) s->memory->getBytesNoCopy();
+			s->kpixels = s->kbase + PAGE_SIZE;
+		} else {
+			s->directSlot = (int8_t) dslot;
+			s->directPhys = directPa;
+			s->kpixels = (uint8_t *) s->directMap->getVirtualAddress();
+			if (directZero) {
+				bzero(s->kpixels, alloc);
+			}
+		}
+	}
 	if (wrapped != NULL) {
 		s->clientTask = current_task();
 		s->clientAddress = wrapped->unsigned64BitValue();
@@ -786,6 +885,23 @@ MiniIOSurfaceDrop(MiniIOSurface * s)
 	IOLockLock(gSurfaceLock);
 	surfaceUnhold(s);
 	IOLockUnlock(gSurfaceLock);
+}
+
+uint32_t
+MiniIOSurface::pixelsPhys32(void) const
+{
+	if (directPhys != 0 && info.allocSize != 0) {
+		return directPhys + info.offset;
+	}
+	if (memory == NULL || client != NULL || info.allocSize == 0) {
+		return 0;
+	}
+	IOByteCount segLen = 0;
+	addr64_t pa = memory->getPhysicalSegment(PAGE_SIZE + info.offset, &segLen, kIOMemoryMapperNone);
+	if (pa == 0 || segLen < info.allocSize || pa + info.allocSize > 0x100000000ULL) {
+		return 0;
+	}
+	return (uint32_t) pa;
 }
 
 MiniIOSurface *
@@ -1043,7 +1159,9 @@ IOSurfaceRootUserClient::addRef(MiniIOSurface * surface)
 	bzero(ref, sizeof(*ref));
 	ref->surface = surface;
 	ref->map = map;
-	if (surface->client != NULL && surface->clientTask != fTask) {
+	if (surface->directMem != NULL) {
+		ref->pixelMap = surface->directMem->createMappingInTask(fTask, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+	} else if (surface->client != NULL && surface->clientTask != fTask) {
 		ref->pixelMap = surface->client->createMappingInTask(fTask, 0, kIOMapAnywhere);
 	}
 	surfaceHold(surface);
@@ -1089,7 +1207,7 @@ IOSurfaceRootUserClient::returnSurface(struct minisurf_client_ref * ref, bool kn
 	memcpy(r + 1, s->planes, size - sizeof(*r));
 	r->shared = address;
 	r->aux = address + MINISURF_AUX_OFFSET;
-	r->base = known ? ~0ULL : s->client == NULL ? address + PAGE_SIZE :
+	r->base = known ? ~0ULL : (s->client == NULL && s->directMem == NULL) ? address + PAGE_SIZE :
 	    ref->pixelMap != NULL ? ref->pixelMap->getAddress() : s->clientAddress;
 	args->structureOutputSize = size;
 	return kIOReturnSuccess;

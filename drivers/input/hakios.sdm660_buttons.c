@@ -24,9 +24,14 @@
 #include <kern/thread_call.h>
 #include <libkern/libkern.h>
 #include <mach/mach_types.h>
+#include <miscfs/devfs/devfs.h>
 #include <pexpert/pexpert.h>
+#include <sys/conf.h>
+#include <sys/hakios.audio.h>
 #include <sys/hakios.input.h>
+#include <sys/sysctl.h>
 #include <sys/systm.h>
+#include <sys/uio.h>
 
 extern vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 extern kern_return_t thread_terminate(thread_t thread);
@@ -49,6 +54,7 @@ wr(vm_offset_t address, uint32_t value)
 #define ARB_CORE_SIZE           0x1000UL
 #define ARB_CNFG_PHYS           0x0800a000UL
 #define ARB_CNFG_SIZE           0x3000UL
+#define ARB_CHNLS_PHYS          0x08400000UL
 #define ARB_OBSERVER_PHYS       0x09400000UL
 #define ARB_SYSTEM              0u
 
@@ -60,14 +66,40 @@ wr(vm_offset_t address, uint32_t value)
 
 #define OBSERVER_COMMAND        0x00u
 #define OBSERVER_STATUS         0x08u
+#define CHANNEL_WDATA0          0x10u
+#define CHANNEL_WDATA1          0x14u
 #define OBSERVER_DATA0          0x18u
 #define OBSERVER_DATA1          0x1cu
 #define STATUS_DONE             0x1u
 #define STATUS_FAILURE          0x2u
 #define STATUS_DENIED           0x4u
 #define STATUS_DROPPED          0x8u
+#define COMMAND_WRITE           (0u << 27)
 #define COMMAND_READ            (1u << 27)
 #define READ_TIMEOUT_US         2000u
+
+/* PM660L WLED4 backlight (0x3d8 ctrl, 0x3d9 sink) */
+#define WLED_CTL_MOD_EN         0x46u   /* BIT(7) = module enable */
+#define WLED_SNK_CURR_SINK      0x46u   /* [7:4] string enables (0x30 = strings 0,1) */
+#define WLED_SNK_SYNC           0x47u   /* [1:0] sync latch for strings 0,1 */
+#define WLED_SNK_BRIGHT(n)      (0x57u + (n) * 0x10u) /* 12-bit LE brightness */
+#define WLED_MAX_BRIGHTNESS     4095
+#define WLED_MIN_BRIGHTNESS     17      /* 0.4% hardware minimum */
+
+/* PM660 Haptics LRA (0x1c0, qcom,pmi8998-haptics) */
+#define HAP_EN_CTL_REG          0x46u   /* BIT(7) = HAP_EN */
+#define HAP_ACT_TYPE_REG        0x4cu   /* 0 = LRA, 1 = ERM */
+#define HAP_WAV_SHAPE_REG       0x4du   /* 1 = sine, 0 = square */
+#define HAP_PLAY_MODE_REG       0x4eu   /* [5:4] 0 = DIRECT */
+#define HAP_VMAX_CFG_REG        0x51u   /* [5:1] VMAX in 116 mV steps */
+#define HAP_ILIM_CFG_REG        0x52u   /* 0 = 400 mA */
+#define HAP_RATE_CFG1_REG       0x54u   /* wave_play_rate_us / 5 LSB (0x35 = 150 Hz) */
+#define HAP_RATE_CFG2_REG       0x55u   /* wave_play_rate_us / 5 MSB (0x05) */
+#define HAP_BRAKE_REG           0x5cu   /* brake pattern (0x0f) */
+#define HAP_PLAY_REG            0x70u   /* BIT(7) = PLAY */
+#define HAP_SILENT_BELOW        512u
+#define HAP_MAX_PULSE_US        250000ULL
+#define HAP_ACTIVE_GAP_US       45000ULL
 
 /* Common PMIC peripheral registers */
 #define REG_TYPE                0x04u
@@ -101,7 +133,9 @@ struct spmi_periph {
 	uint16_t    id;         /* (slave << 8) | periph */
 	uint16_t    channel;
 	bool        found;
+	bool        writable;
 	vm_offset_t obs;
+	vm_offset_t chnl;
 };
 
 static vm_offset_t arb_core, arb_cnfg;
@@ -113,6 +147,9 @@ static struct spmi_periph p_fg_soc  = { .name = "PM660 FG_SOC",    .id = 0x040 }
 static struct spmi_periph p_fg_info = { .name = "PM660 FG_INFO",   .id = 0x041 };
 static struct spmi_periph p_chgr    = { .name = "PM660 SMB2_CHGR", .id = 0x010 };
 static struct spmi_periph p_usbin   = { .name = "PM660 SMB2_USB",  .id = 0x013 };
+static struct spmi_periph p_wled_c  = { .name = "PM660L WLED_CTL", .id = 0x3d8 };
+static struct spmi_periph p_wled_s  = { .name = "PM660L WLED_SNK", .id = 0x3d9 };
+static struct spmi_periph p_haptic  = { .name = "PM660 HAPTICS",   .id = 0x1c0 };
 
 static struct {
 	uint64_t reads, failed, total_ns, longest_ns;
@@ -162,6 +199,84 @@ spmi_read(const struct spmi_periph *p, uint8_t reg, uint8_t *bytes, uint32_t cou
 		bus.failed++;
 	}
 	return problem;
+}
+
+static volatile bool pmic_leaving;
+
+static const char *
+spmi_write(const struct spmi_periph *p, uint8_t reg, const uint8_t *bytes, uint32_t count)
+{
+	uint64_t start = mach_absolute_time(), now, interval;
+	uint32_t status, w0 = 0, w1 = 0;
+	const char *problem = NULL;
+
+	if (!p->found || !p->writable || !p->chnl || count == 0 || count > 8) {
+		return "peripheral not writable";
+	}
+	for (uint32_t i = 0; i < count; i++) {
+		if (i < 4) {
+			w0 |= (uint32_t)bytes[i] << (8u * i);
+		} else {
+			w1 |= (uint32_t)bytes[i] << (8u * (i - 4));
+		}
+	}
+	nanoseconds_to_absolutetime(READ_TIMEOUT_US * (uint64_t)NSEC_PER_USEC, &interval);
+	for (int tries = 0; tries < 3; tries++) {
+		if (!pmic_leaving) {
+			hakios_spmi_lock();
+		}
+		wr(p->chnl + CHANNEL_WDATA0, w0);
+		if (count > 4) {
+			wr(p->chnl + CHANNEL_WDATA1, w1);
+		}
+		wr(p->chnl + OBSERVER_COMMAND, COMMAND_WRITE | ((uint32_t)reg << 4) | (count - 1u));
+		start = mach_absolute_time();
+		do {
+			status = rd(p->chnl + OBSERVER_STATUS);
+			now = mach_absolute_time();
+		} while (!(status & STATUS_DONE) && now - start < interval);
+		if (!pmic_leaving) {
+			hakios_spmi_unlock();
+		}
+		if (!(status & STATUS_DONE)) {
+			problem = "timeout";
+		} else if (status & STATUS_DENIED) {
+			problem = "denied";
+		} else if (status & STATUS_FAILURE) {
+			problem = "failure";
+		} else if (status & STATUS_DROPPED) {
+			problem = "dropped";
+			continue;
+		} else {
+			problem = NULL;
+		}
+		break;
+	}
+	return problem;
+}
+
+static inline const char *
+spmi_write_u8(const struct spmi_periph *p, uint8_t reg, uint8_t val)
+{
+	return spmi_write(p, reg, &val, 1);
+}
+
+static void
+spmi_map_write(struct spmi_periph *p)
+{
+	if (!p->found || p->chnl) {
+		return;
+	}
+	uint32_t owner = arb_cnfg ? (rd(arb_cnfg + ARB_OWNER(p->channel)) & 7u) : 0u;
+	if (owner != ARB_SYSTEM) {
+		hakios_tl("sdm660_pmic: %s ch %u owned by EE %u (read-only)\n", p->name, p->channel, owner);
+		return;
+	}
+	vm_offset_t phys = ARB_CHNLS_PHYS + 0x1000UL * ARB_SYSTEM + 0x8000UL * p->channel;
+	p->chnl = ml_io_map(phys, 0x1000UL);
+	if (p->chnl) {
+		p->writable = true;
+	}
 }
 
 static void
@@ -356,6 +471,270 @@ poll_battery(bool verbose)
 	}
 }
 
+/* ---- PM660L WLED4 Backlight & PM660 Haptics (SPMI v3) ---- */
+
+SYSCTL_DECL(_kern_hakios);
+
+static bool wled_ready;
+static bool wled_enabled = true;
+static int  wled_level = 2047;
+static int  wled_saved = 2047;
+
+static int
+wled_set_brightness(int level)
+{
+	if (!wled_ready) {
+		return ENXIO;
+	}
+	if (level < 0) {
+		level = 0;
+	}
+	if (level > WLED_MAX_BRIGHTNESS) {
+		level = WLED_MAX_BRIGHTNESS;
+	}
+	if (level == 0) {
+		if (wled_enabled) {
+			const char *e = spmi_write_u8(&p_wled_c, WLED_CTL_MOD_EN, 0x00u);
+			if (e != NULL) {
+				hakios_tl("sdm660_pmic: wled off failed: %s\n", e);
+				return EIO;
+			}
+			wled_enabled = false;
+		}
+		wled_level = 0;
+		return 0;
+	}
+	int hw = level < WLED_MIN_BRIGHTNESS ? WLED_MIN_BRIGHTNESS : level;
+	uint8_t br[2] = { (uint8_t)(hw & 0xff), (uint8_t)((hw >> 8) & 0x0f) };
+	const char *e0 = spmi_write(&p_wled_s, WLED_SNK_BRIGHT(0), br, 2);
+	const char *e1 = spmi_write(&p_wled_s, WLED_SNK_BRIGHT(1), br, 2);
+	const char *es0 = spmi_write_u8(&p_wled_s, WLED_SNK_SYNC, 0x00u);
+	const char *es1 = spmi_write_u8(&p_wled_s, WLED_SNK_SYNC, 0x03u);
+	if (e0 || e1 || es0 || es1) {
+		hakios_tl("sdm660_pmic: wled set(%d) failed (%s/%s/%s/%s)\n",
+		    hw, e0 ? e0 : "ok", e1 ? e1 : "ok", es0 ? es0 : "ok", es1 ? es1 : "ok");
+		return EIO;
+	}
+	if (!wled_enabled) {
+		const char *en = spmi_write_u8(&p_wled_c, WLED_CTL_MOD_EN, 0x80u);
+		if (en != NULL) {
+			hakios_tl("sdm660_pmic: wled on failed: %s\n", en);
+			return EIO;
+		}
+		wled_enabled = true;
+	}
+	wled_level = hw;
+	return 0;
+}
+
+static int
+sysctl_hakios_backlight(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int val = wled_level;
+	int err = sysctl_handle_int(oidp, &val, 0, req);
+	if (err == 0 && req->newptr != USER_ADDR_NULL) {
+		err = wled_set_brightness(val);
+	}
+	return err;
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, backlight,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_hakios_backlight, "I", "PM660L WLED4 backlight brightness (0..4095)");
+
+static bool haptic_ready;
+static bool haptic_playing;
+static volatile uint64_t hap_heard_us, hap_quiet_us, hap_onset_us;
+static volatile uint32_t hap_heard_peak;
+static volatile uint64_t hap_manual_until_us;
+
+static uint64_t
+pmic_now_us(void)
+{
+	uint64_t ns;
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+	return ns / NSEC_PER_USEC;
+}
+
+static void
+haptic_hw_stop(void)
+{
+	if (!haptic_ready) {
+		return;
+	}
+	(void)spmi_write_u8(&p_haptic, HAP_PLAY_REG, 0x00u);
+	(void)spmi_write_u8(&p_haptic, HAP_EN_CTL_REG, 0x00u);
+	haptic_playing = false;
+}
+
+static void
+haptic_hw_start(uint32_t peak)
+{
+	if (!haptic_ready || pmic_leaving) {
+		return;
+	}
+	/* Map peak (512..32767) to safe LRA VMAX 1.4V..2.6V (steps of 116 mV, bits [5:1]) */
+	uint32_t mv = 1400u + (peak > 32767u ? 32767u : peak) * 1200u / 32767u;
+	uint8_t vmax = (uint8_t)(((mv / 116u) & 0x1fu) << 1);
+	(void)spmi_write_u8(&p_haptic, HAP_VMAX_CFG_REG, vmax);
+	(void)spmi_write_u8(&p_haptic, HAP_EN_CTL_REG, 0x80u);
+	(void)spmi_write_u8(&p_haptic, HAP_PLAY_REG, 0x80u);
+	haptic_playing = true;
+}
+
+static void
+poll_haptics(void)
+{
+	if (!haptic_ready || pmic_leaving) {
+		return;
+	}
+	uint64_t now = pmic_now_us();
+	bool want = false;
+	uint32_t peak = 16000u;
+
+	if (hap_manual_until_us > now) {
+		want = true;
+	} else if (hap_heard_us != 0 && hap_heard_us >= hap_quiet_us &&
+	    now - hap_heard_us < HAP_ACTIVE_GAP_US &&
+	    now - hap_onset_us < HAP_MAX_PULSE_US) {
+		want = true;
+		peak = hap_heard_peak;
+	}
+
+	if (want && !haptic_playing) {
+		haptic_hw_start(peak);
+	} else if (!want && haptic_playing) {
+		haptic_hw_stop();
+	}
+}
+
+static int
+sdm660_haptic_open(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+{
+	return 0;
+}
+
+static int
+sdm660_haptic_close(__unused dev_t dev, __unused int flags, __unused int devtype, __unused struct proc *p)
+{
+	return 0;
+}
+
+static int
+sdm660_haptic_write(__unused dev_t dev, struct uio *uio, __unused int ioflag)
+{
+	int16_t samples[256];
+	int error = 0;
+
+	while (uio_resid(uio) >= 2) {
+		user_ssize_t bytes = uio_resid(uio);
+		uint32_t peak = 0;
+		if (bytes > (user_ssize_t)sizeof(samples)) {
+			bytes = sizeof(samples);
+		}
+		bytes &= ~(user_ssize_t)1;
+		if ((error = uiomove((caddr_t)samples, (int)bytes, uio)) != 0) {
+			break;
+		}
+		for (unsigned i = 0; i < (unsigned)(bytes / 2); i++) {
+			uint32_t v = samples[i] < 0 ? (uint32_t)-(int32_t)samples[i] : (uint32_t)samples[i];
+			if (v > peak) {
+				peak = v;
+			}
+		}
+		if (peak > HAP_SILENT_BELOW) {
+			uint64_t now = pmic_now_us();
+			if (hap_heard_us == 0 || hap_quiet_us > hap_heard_us || now - hap_heard_us >= HAP_ACTIVE_GAP_US) {
+				hap_onset_us = now;
+				hap_heard_peak = 0;
+			}
+			hap_heard_us = now;
+			if (peak > hap_heard_peak) {
+				hap_heard_peak = peak;
+			}
+		} else {
+			hap_quiet_us = pmic_now_us();
+		}
+	}
+	return error;
+}
+
+static const struct cdevsw sdm660_haptic_cdevsw = {
+	.d_open     = sdm660_haptic_open,
+	.d_close    = sdm660_haptic_close,
+	.d_read     = eno_rdwrt,
+	.d_write    = sdm660_haptic_write,
+	.d_ioctl    = eno_ioctl,
+	.d_stop     = eno_stop,
+	.d_reset    = eno_reset,
+	.d_ttys     = NULL,
+	.d_select   = eno_select,
+	.d_mmap     = eno_mmap,
+	.d_strategy = eno_strat,
+	.d_reserved_1 = eno_getc,
+	.d_reserved_2 = eno_putc,
+	.d_type     = 0,
+};
+
+static int
+sysctl_hakios_haptic_ms(__unused struct sysctl_oid *oidp, __unused void *arg1, __unused int arg2,
+    struct sysctl_req *req)
+{
+	int ms = 0;
+	int err = sysctl_handle_int(oidp, &ms, 0, req);
+	if (err == 0 && req->newptr != USER_ADDR_NULL && haptic_ready) {
+		if (ms > 0) {
+			if (ms > 250) {
+				ms = 250;
+			}
+			hap_manual_until_us = pmic_now_us() + (uint64_t)ms * 1000ULL;
+		} else {
+			hap_manual_until_us = 0;
+			haptic_hw_stop();
+		}
+	}
+	return err;
+}
+
+SYSCTL_PROC(_kern_hakios, OID_AUTO, haptic_ms,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, sysctl_hakios_haptic_ms, "I", "Trigger a PM660 LRA haptic pulse (1..250 ms)");
+
+void
+hakios_haptic_init(void)
+{
+	/* Initialized on sdm660_pmic_thread once SPMI arbiter is mapped. */
+}
+
+void
+hakios_haptic_pretend(uint32_t peak)
+{
+	uint64_t now = pmic_now_us();
+	if (peak <= HAP_SILENT_BELOW) {
+		hap_quiet_us = now;
+		return;
+	}
+	if (hap_heard_us == 0 || hap_quiet_us > hap_heard_us || now - hap_heard_us >= HAP_ACTIVE_GAP_US) {
+		hap_onset_us = now;
+		hap_heard_peak = 0;
+	}
+	hap_heard_us = now;
+	if (peak > hap_heard_peak) {
+		hap_heard_peak = peak;
+	}
+}
+
+void
+hakios_haptic_quiesce(void)
+{
+	pmic_leaving = true;
+	haptic_hw_stop();
+	if (wled_ready && (!wled_enabled || wled_level < 400)) {
+		(void)wled_set_brightness(wled_saved > 400 ? wled_saved : 2047);
+	}
+}
+
 static void
 sdm660_pmic_thread(void *parameter, __unused wait_result_t result)
 {
@@ -437,21 +816,70 @@ sdm660_pmic_thread(void *parameter, __unused wait_result_t result)
 		poll_battery(true);
 	}
 
-	if (!btn_power.usable && !btn_vdown.usable && !btn_vup.usable && !p_fg_soc.found) {
+	/* PM660L WLED4 backlight (0x3d8 ctrl, 0x3d9 sink) */
+	find_channel(&p_wled_c, channels);
+	find_channel(&p_wled_s, channels);
+	if (p_wled_c.found && p_wled_s.found) {
+		spmi_map_write(&p_wled_c);
+		spmi_map_write(&p_wled_s);
+		uint8_t ctl_en = 0x80, br[2] = { 0xff, 0x07 };
+		(void)spmi_read(&p_wled_c, WLED_CTL_MOD_EN, &ctl_en, 1);
+		(void)spmi_read(&p_wled_s, WLED_SNK_BRIGHT(0), br, 2);
+		wled_enabled = (ctl_en & 0x80u) != 0;
+		wled_level = (int)((uint16_t)br[0] | (((uint16_t)br[1] & 0x0fu) << 8));
+		wled_saved = wled_level > 0 ? wled_level : 2047;
+		if (p_wled_c.writable && p_wled_s.writable) {
+			wled_ready = true;
+			hakios_tl("sdm660_pmic: PM660L WLED4 backlight ready (initial=%d/4095, en=%u)\n",
+			    wled_level, wled_enabled);
+		}
+	}
+
+	/* PM660 Haptics LRA (0x1c0, qcom,pmi8998-haptics) -> /dev/hakios-haptic */
+	find_channel(&p_haptic, channels);
+	if (p_haptic.found) {
+		spmi_map_write(&p_haptic);
+		if (p_haptic.writable) {
+			(void)spmi_write_u8(&p_haptic, HAP_PLAY_REG, 0x00u);
+			(void)spmi_write_u8(&p_haptic, HAP_EN_CTL_REG, 0x00u);
+			(void)spmi_write_u8(&p_haptic, HAP_ACT_TYPE_REG, 0x00u);  /* LRA */
+			(void)spmi_write_u8(&p_haptic, HAP_WAV_SHAPE_REG, 0x01u); /* sine */
+			(void)spmi_write_u8(&p_haptic, HAP_PLAY_MODE_REG, 0x00u); /* DIRECT */
+			(void)spmi_write_u8(&p_haptic, HAP_ILIM_CFG_REG, 0x00u);  /* 400 mA */
+			(void)spmi_write_u8(&p_haptic, HAP_RATE_CFG1_REG, 0x35u); /* 6667 us / 5 = 0x535 */
+			(void)spmi_write_u8(&p_haptic, HAP_RATE_CFG2_REG, 0x05u);
+			(void)spmi_write_u8(&p_haptic, HAP_BRAKE_REG, 0x0fu);
+			int major = cdevsw_add(-1, &sdm660_haptic_cdevsw);
+			if (major >= 0 &&
+			    devfs_make_node(makedev(major, 0), DEVFS_CHAR, UID_ROOT, GID_WHEEL, 0666, "hakios-haptic") != NULL) {
+				haptic_ready = true;
+				hakios_tl("sdm660_pmic: PM660 LRA haptics ready (/dev/hakios-haptic)\n");
+			} else {
+				hakios_tl("sdm660_pmic: failed to create /dev/hakios-haptic\n");
+			}
+		}
+	}
+
+	if (!btn_power.usable && !btn_vdown.usable && !btn_vup.usable && !p_fg_soc.found && !wled_ready && !haptic_ready) {
 		hakios_tl("sdm660_pmic: nothing usable found, stopping\n");
 		thread_terminate(current_thread());
 		return;
 	}
 
-	hakios_tl("sdm660_pmic: watching%s%s%s%s\n",
+	hakios_tl("sdm660_pmic: watching%s%s%s%s%s%s\n",
 	    btn_power.usable ? " power" : "",
 	    btn_vup.usable ? " vol-up" : "",
 	    btn_vdown.usable ? " vol-down" : "",
-	    (do_battery && p_fg_soc.found) ? " battery" : "");
+	    (do_battery && p_fg_soc.found) ? " battery" : "",
+	    wled_ready ? " backlight" : "",
+	    haptic_ready ? " haptics" : "");
 
 	for (unsigned tick = 1;; tick++) {
 		if (do_buttons) {
 			poll_buttons();
+		}
+		if (haptic_ready) {
+			poll_haptics();
 		}
 		if (do_battery && p_fg_soc.found && (tick % BATT_TICKS) == 0) {
 			poll_battery((tick % MINUTE_TICKS) == 0);

@@ -261,7 +261,75 @@ static TUNABLE(uint32_t, gMeasure, "fb_measure", 0);
  * starts, with fb_measure's reads, and if it does not count as a line counter should, frames stay on their beat.
  */
 static TUNABLE(uint32_t, gBeam, "fb_beam", 1);
+static TUNABLE(uint32_t, gMdpProbe, "mdp_probe", 0);
+static TUNABLE(uint32_t, gMdpScanout, "mdp_scanout", 0);
+static TUNABLE(uint32_t, gMdpDirect, "mdp_direct", 0);
 extern "C" vm_offset_t ml_io_map(vm_offset_t phys_addr, vm_size_t size);
+extern "C" vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size, unsigned int flags);
+extern "C" void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
+extern "C" void hakios_tl(const char *format, ...) __printflike(1, 2);
+
+/* SDM660 MDP5 hardware scanout registers (relative to 0x0c901000) */
+#define SDM660_MDP5_PHYS        0x0c901000UL
+#define SDM660_MDP5_CTL0_OFF    0x01000UL
+#define SDM660_MDP5_VIG0_OFF    0x04000UL
+#define MDP5_CTL_FLUSH          0x18u
+#define MDP5_CTL_FLUSH_VIG0     (1u << 0)
+#define MDP5_PIPE_OUT_SIZE      0x0cu
+#define MDP5_PIPE_SRC0_ADDR     0x14u
+#define MDP5_PIPE_SRC_YSTRIDE0  0x24u
+#include <vm/memory_types.h>
+#define SDM660_SPLASH_STRIDE    0x00900000u     /* 9 MiB slot inside 36 MiB cont_splash (0x9d400000 + 0x23ff000) */
+
+class IOMobileFramebuffer;
+static IOMobileFramebuffer * gPrimaryFB;
+
+static void
+mdp5ProbeSDM660(void)
+{
+	/* Read-only snapshot of SDM660 MDP5 (0x0c901000) active pipes & CTLs. */
+	vm_offset_t mdp = ml_io_map(0x0c901000UL, 0x30000UL);
+	if (mdp == 0) {
+		hakios_tl("mdp5: ml_io_map failed\n");
+		return;
+	}
+	uint32_t hwver = *(volatile uint32_t *)(mdp + 0x000);
+	hakios_tl("mdp5: SDM660 MDP5 @ 0x0c901000 hw_ver=%#x\n", hwver);
+	static const uint32_t ctl_off[5] = { 0x01000, 0x01200, 0x01400, 0x01600, 0x01800 };
+	for (unsigned i = 0; i < 5; i++) {
+		vm_offset_t c = mdp + ctl_off[i];
+		uint32_t l0 = *(volatile uint32_t *)(c + 0x00);
+		uint32_t l1 = *(volatile uint32_t *)(c + 0x04);
+		uint32_t top = *(volatile uint32_t *)(c + 0x14);
+		uint32_t flush = *(volatile uint32_t *)(c + 0x18);
+		if (l0 || l1 || top || flush) {
+			hakios_tl("mdp5:   CTL%u (+%#x): layer0=%#x layer1=%#x top=%#x flush=%#x\n",
+			    i, ctl_off[i], l0, l1, top, flush);
+		}
+	}
+	static const struct { const char *name; uint32_t off; } pipes[] = {
+		{ "VIG0", 0x04000 }, { "VIG1", 0x06000 },
+		{ "RGB0", 0x14000 }, { "RGB1", 0x16000 }, { "RGB2", 0x18000 }, { "RGB3", 0x1a000 },
+		{ "DMA0", 0x24000 }, { "DMA1", 0x26000 },
+	};
+	for (unsigned i = 0; i < sizeof(pipes) / sizeof(pipes[0]); i++) {
+		vm_offset_t p = mdp + pipes[i].off;
+		uint32_t ssz = *(volatile uint32_t *)(p + 0x00);
+		uint32_t isz = *(volatile uint32_t *)(p + 0x04);
+		uint32_t osz = *(volatile uint32_t *)(p + 0x0c);
+		uint32_t addr = *(volatile uint32_t *)(p + 0x14);
+		uint32_t stride = *(volatile uint32_t *)(p + 0x24);
+		uint32_t fmt = *(volatile uint32_t *)(p + 0x30);
+		uint32_t unp = *(volatile uint32_t *)(p + 0x34);
+		uint32_t op = *(volatile uint32_t *)(p + 0x38);
+		if (ssz || addr) {
+			hakios_tl("mdp5:   %s (+%#x): src=%ux%u img=%ux%u out=%ux%u addr=%#x stride=%u fmt=%#x unp=%#x op=%#x\n",
+			    pipes[i].name, pipes[i].off,
+			    ssz & 0xffff, ssz >> 16, isz & 0xffff, isz >> 16, osz & 0xffff, osz >> 16,
+			    addr, stride & 0xffff, fmt, unp, op);
+		}
+	}
+}
 static inline uint32_t refreshHz(void);
 
 /*
@@ -459,6 +527,27 @@ public:
 	uint32_t *      fHelperBlend[7];
 	uint32_t *      fHelperOut[7];
 	void record(MiniIOSurface * s);
+	/* SDM660 MDP5 hardware double-buffered & zero-copy direct scanout (mdp_scanout=1 / mdp_direct=1) */
+	bool            fMdpActive;
+	bool            fMdpDirectOnly;
+	vm_offset_t     fMdpBase;
+	uint8_t *       fMdpBootVa;
+	uint32_t        fMdpBootPhys;
+	uint32_t        fMdpBootStride;
+	uint8_t *       fMdpVa[3];
+	uint32_t        fMdpPa[3];
+	int             fMdpScanning;
+	int             fMdpPending;
+	uint8_t *       fMdpLastVa;
+	uint32_t        fMdpLastStride;
+	MiniIOSurface * fMdpHeldCurr;
+	MiniIOSurface * fMdpHeldPrev;
+	uint32_t        fMdpDirectFlips, fMdpBufFlips, fMdpLatched;
+	void mdp5Init(void);
+	void mdp5PollLatch(void);
+	void mdp5WaitFlush(void);
+	void mdp5Flip(uint32_t pa, uint32_t stride, uint8_t * va);
+	void mdp5Quiesce(void);
 };
 
 OSDefineMetaClassAndStructors(IOMobileFramebuffer, IOService);
@@ -581,6 +670,9 @@ IOMobileFramebuffer::start(IOService * provider)
 		    vinfo.v_depth);
 		return false;
 	}
+	if (gMdpProbe != 0) {
+		mdp5ProbeSDM660();
+	}
 	if (gBeam != 0 && kernel_thread_start(beamProbeMain, this, &thread) == KERN_SUCCESS) {
 		thread_set_thread_name(thread, "the panel's scan: looked at");
 		thread_deallocate(thread);
@@ -648,6 +740,10 @@ IOMobileFramebuffer::start(IOService * provider)
 	fDiffLeft = fDiffTop = ~0u;
 	IOLog("MiniIOMobileFramebuffer: display %ux%u on a panel of %ux%u (%u bytes per row)\n", fWidth, fHeight,
 	    fPanelWidth, fPanelHeight, fRowBytes);
+	gPrimaryFB = this;
+	if (gMdpScanout != 0 || gMdpDirect != 0) {
+		mdp5Init();
+	}
 
 	if (gRecSeconds != 0) {
 		/* one piece of physical memory: the loader will send it over USB as it lies */
@@ -1453,6 +1549,149 @@ IOMobileFramebuffer::settle(const uint8_t * swap, MiniIOSurface ** surfaces)
 
 /* A swap's surfaces onto the panel, once the GPU is done with them. */
 void
+IOMobileFramebuffer::mdp5Init(void)
+{
+	char version[128] = "";
+	if (!PE_parse_boot_argn("hakios_kver", version, sizeof(version)) || strnstr(version, "-sdm660-", sizeof(version)) == NULL) {
+		return;
+	}
+	vm_offset_t mdp = ml_io_map(SDM660_MDP5_PHYS, 0x8000UL);
+	if (mdp == 0) {
+		hakios_tl("mdp5: scanout ml_io_map failed\n");
+		return;
+	}
+	uint32_t outSz = *(volatile uint32_t *)(mdp + SDM660_MDP5_VIG0_OFF + MDP5_PIPE_OUT_SIZE);
+	uint32_t bootPa = *(volatile uint32_t *)(mdp + SDM660_MDP5_VIG0_OFF + MDP5_PIPE_SRC0_ADDR);
+	uint32_t bootStride = *(volatile uint32_t *)(mdp + SDM660_MDP5_VIG0_OFF + MDP5_PIPE_SRC_YSTRIDE0) & 0xffffu;
+	if (outSz != ((fPanelHeight << 16) | fPanelWidth) || bootPa == 0 || bootStride < fPanelWidth * 4) {
+		hakios_tl("mdp5: VIG0 unexpected out=%#x pa=%#x stride=%u (panel %ux%u); staying on CPU copy\n",
+		    outSz, bootPa, bootStride, fPanelWidth, fPanelHeight);
+		return;
+	}
+	mach_vm_size_t fbBytes = (mach_vm_size_t) fRowBytes * fPanelHeight;
+	if (bootPa != 0x9d400000u || fbBytes > SDM660_SPLASH_STRIDE) {
+		hakios_tl("mdp5: unexpected bootPa=%#x or fbBytes=%llu; staying on CPU copy\n", bootPa, fbBytes);
+		return;
+	}
+	/* Triple-buffer inside SDM660's 36 MiB reserved cont_splash carveout (0x9d400000 + 0x23ff000): 0 bytes of XNU RAM used.
+	 * With mdp_direct=1, slots 0x9dd00000/0x9e600000/0x9ef00000 belong to MiniIOSurface for 0-copy GPU->MDP5 direct scanout. */
+	fMdpPa[0] = bootPa;
+	fMdpVa[0] = fBase;
+	if (gMdpDirect != 0) {
+		fMdpDirectOnly = true;
+	} else {
+		for (unsigned i = 1; i < 3; i++) {
+			fMdpPa[i] = bootPa + i * SDM660_SPLASH_STRIDE;
+			vm_offset_t va = ml_io_map_unmappable(fMdpPa[i], (vm_size_t) ((fbBytes + 0x3fffULL) & ~0x3fffULL), VM_WIMG_WCOMB);
+			if (va == 0) {
+				hakios_tl("mdp5: ml_io_map_unmappable failed for buf%u @ %#x\n", i, fMdpPa[i]);
+				return;
+			}
+			fMdpVa[i] = (uint8_t *) va;
+			bzero(fMdpVa[i], (size_t) fbBytes);
+		}
+	}
+	fMdpBase = mdp;
+	fMdpBootVa = fBase;
+	fMdpBootPhys = bootPa;
+	fMdpBootStride = bootStride;
+	fMdpLastVa = fMdpBootVa;
+	fMdpLastStride = fMdpBootStride;
+	fMdpScanning = 0; /* buf0 (bootPa) is currently live on screen */
+	fMdpPending = -1;
+	fMdpActive = true;
+	if (fMdpDirectOnly) {
+		hakios_tl("mdp5: hardware ZERO-COPY DIRECT scanout READY (VIG0 boot=%#x direct_slots=0x9dd/0x9e6/0x9ef)\n", bootPa);
+	} else {
+		hakios_tl("mdp5: hardware TRIPLE-BUFFER scanout READY (VIG0 buf0=%#x buf1=%#x buf2=%#x stride=%u)\n",
+		    fMdpPa[0], fMdpPa[1], fMdpPa[2], bootStride);
+	}
+}
+
+void
+IOMobileFramebuffer::mdp5PollLatch(void)
+{
+	if (!fMdpActive || fMdpPending < 0) {
+		return;
+	}
+	volatile uint32_t * flushReg = (volatile uint32_t *)(fMdpBase + SDM660_MDP5_CTL0_OFF + MDP5_CTL_FLUSH);
+	if ((*flushReg & MDP5_CTL_FLUSH_VIG0) == 0) {
+		fMdpScanning = fMdpPending;
+		fMdpPending = -1;
+		fMdpLatched++;
+	}
+}
+
+void
+IOMobileFramebuffer::mdp5WaitFlush(void)
+{
+	if (!fMdpActive) {
+		return;
+	}
+	volatile uint32_t * flushReg = (volatile uint32_t *)(fMdpBase + SDM660_MDP5_CTL0_OFF + MDP5_CTL_FLUSH);
+	if ((*flushReg & MDP5_CTL_FLUSH_VIG0) == 0) {
+		mdp5PollLatch();
+		return;
+	}
+	uint64_t deadline;
+	nanoseconds_to_absolutetime(22 * NSEC_PER_MSEC, &deadline);
+	deadline += mach_absolute_time();
+	while ((*flushReg & MDP5_CTL_FLUSH_VIG0) != 0 && mach_absolute_time() < deadline) {
+		delay(50);
+	}
+	mdp5PollLatch();
+}
+
+void
+IOMobileFramebuffer::mdp5Flip(uint32_t pa, uint32_t stride, uint8_t * va)
+{
+	__asm__ volatile ("dmb sy" ::: "memory");
+	*(volatile uint32_t *)(fMdpBase + SDM660_MDP5_VIG0_OFF + MDP5_PIPE_SRC0_ADDR) = pa;
+	*(volatile uint32_t *)(fMdpBase + SDM660_MDP5_VIG0_OFF + MDP5_PIPE_SRC_YSTRIDE0) = stride;
+	__asm__ volatile ("dmb sy" ::: "memory");
+	*(volatile uint32_t *)(fMdpBase + SDM660_MDP5_CTL0_OFF + MDP5_CTL_FLUSH) = MDP5_CTL_FLUSH_VIG0;
+	__asm__ volatile ("dmb sy" ::: "memory");
+	fMdpLastVa = va;
+	fMdpLastStride = stride;
+}
+
+void
+IOMobileFramebuffer::mdp5Quiesce(void)
+{
+	if (!fMdpActive || fMdpBase == 0) {
+		return;
+	}
+	/* Copy the last presented frame into the boot framebuffer so loader/screenshot sees it intact. */
+	if (fMdpLastVa != NULL && fMdpBootVa != NULL && fMdpLastVa != fMdpBootVa) {
+		size_t rowBytes = (size_t) fPanelWidth * 4;
+		for (uint32_t y = 0; y < fPanelHeight; y++) {
+			memcpy(fMdpBootVa + (size_t) y * fMdpBootStride, fMdpLastVa + (size_t) y * fMdpLastStride, rowBytes);
+		}
+		__asm__ volatile ("dmb sy" ::: "memory");
+	}
+	*(volatile uint32_t *)(fMdpBase + SDM660_MDP5_VIG0_OFF + MDP5_PIPE_SRC0_ADDR) = fMdpBootPhys;
+	*(volatile uint32_t *)(fMdpBase + SDM660_MDP5_VIG0_OFF + MDP5_PIPE_SRC_YSTRIDE0) = fMdpBootStride;
+	__asm__ volatile ("dmb sy" ::: "memory");
+	*(volatile uint32_t *)(fMdpBase + SDM660_MDP5_CTL0_OFF + MDP5_CTL_FLUSH) = MDP5_CTL_FLUSH_VIG0;
+	__asm__ volatile ("dmb sy" ::: "memory");
+	volatile uint32_t * flushReg = (volatile uint32_t *)(fMdpBase + SDM660_MDP5_CTL0_OFF + MDP5_CTL_FLUSH);
+	for (unsigned i = 0; i < 500 && (*flushReg & MDP5_CTL_FLUSH_VIG0) != 0; i++) {
+		delay(50);
+	}
+	fMdpActive = false;
+	hakios_tl("mdp5: quiesced back to boot FB %#x (direct=%u triplebuf=%u latched=%u)\n",
+	    fMdpBootPhys, fMdpDirectFlips, fMdpBufFlips, fMdpLatched);
+}
+
+extern "C" void
+hakios_fb_quiesce(void)
+{
+	if (gPrimaryFB != NULL) {
+		gPrimaryFB->mdp5Quiesce();
+	}
+}
+
+void
 IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 {
 	uint32_t set = swapWord(swap, SWAP_LAYERS_SET);
@@ -1460,17 +1699,53 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 	uint32_t layers = 0;
 	MiniIOSurface * recorded = NULL;
 	bool report;
+	bool directScanout = false;
+	uint32_t directPhys = 0;
+	MiniIOSurface * directSurf = NULL;
 
-	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-		if (surfaces[layer] != NULL && !MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS)) {
+	/* Check if this swap qualifies for zero-copy direct MDP5 VIG0 scanout (1 full-screen unscaled contiguous <4GB surface). */
+	if (fMdpActive && gRecSeconds == 0 && !fDiff && surfaces[0] != NULL &&
+	    surfaces[1] == NULL && surfaces[2] == NULL && surfaces[3] == NULL &&
+	    surfaces[0]->info.bytesPerElement == 4 && surfaces[0]->info.planeCount == 0 &&
+	    surfaces[0]->info.width == fPanelWidth && surfaces[0]->info.height == fPanelHeight) {
+		int32_t s0[4], d0[4];
+		memcpy(s0, swap + SWAP_SOURCE(0), sizeof(s0));
+		memcpy(d0, swap + SWAP_DEST(0), sizeof(d0));
+		bool fullSrc = (s0[2] <= 0 || s0[3] <= 0) || (s0[0] == 0 && s0[1] == 0 && (uint32_t) s0[2] == fPanelWidth && (uint32_t) s0[3] == fPanelHeight);
+		bool fullDst = (d0[2] <= 0 || d0[3] <= 0) || (d0[0] == 0 && d0[1] == 0 && (uint32_t) d0[2] == fWidth && (uint32_t) d0[3] == fHeight);
+		if (fullSrc && fullDst) {
+			directPhys = surfaces[0]->pixelsPhys32();
+			if (directPhys != 0) {
+				directScanout = true;
+				directSurf = surfaces[0];
+			}
+		}
+	}
+
+	if (directScanout) {
+		if (!MiniIOSurfaceWaitGPU(directSurf, SWAP_GPU_MS)) {
 			IOLog("MiniIOMobileFramebuffer: swap %u: the GPU is not done with surface %u after %u ms; shown as it is\n",
-			    swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_GPU_MS);
+			    swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(0)), SWAP_GPU_MS);
+		}
+		if (directSurf->drawn == 0 && directSurf->directMem == NULL && directSurf->pixels() != NULL && directSurf->info.allocSize != 0) {
+			FlushPoC_DcacheRegion((vm_offset_t) directSurf->pixels(), directSurf->info.allocSize);
+		}
+	} else {
+		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+			if (surfaces[layer] != NULL && !MiniIOSurfaceDrawn(surfaces[layer], SWAP_GPU_MS)) {
+				IOLog("MiniIOMobileFramebuffer: swap %u: the GPU is not done with surface %u after %u ms; shown as it is\n",
+				    swapWord(swap, SWAP_ID), swapWord(swap, SWAP_SURFACE(layer)), SWAP_GPU_MS);
+			}
 		}
 	}
 	fStatWaiting += mach_absolute_time() - began;
 	began = ready = mach_absolute_time();
-	fBeamScan = fBeamIntf != 0 ? beamNextScan(began) : 0;
-	if (fBeamIntf != 0) {
+	fBeamScan = (!fMdpActive && fBeamIntf != 0) ? beamNextScan(began) : 0;
+	if (fMdpActive) {
+		/* Wait-free triple-buffered or zero-copy direct VIG0 scanout: poll VSYNC latch (0 us wait). */
+		mdp5PollLatch();
+		fStatOnBeat++;
+	} else if (fBeamIntf != 0) {
 		/* (on the panel when that scan reads it: that is the beat now, kept by the panel) */
 		fStatOnBeat++;
 	} else if (gOnTheBeat) {
@@ -1516,53 +1791,110 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		    swapWord(swap, SWAP_ID), fSwapsShown, swapWord(swap, SWAP_SURFACE(0)), swapWord(swap, SWAP_SURFACE(1)),
 		    swapWord(swap, SWAP_SURFACE(2)), swapWord(swap, SWAP_SURFACE(3)), set, swapWord(swap, SWAP_LAYERS_CLEARED));
 	}
-	for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
-		uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
-		int32_t src[4], dst[4];
-		MiniIOSurface * s;
-
-		layers |= sid != 0 ? 1u << layer : 0;
-		/* the frames' surfaces: is it a few, in turn? */
-		for (unsigned i = 0; layer == 0 && sid != 0 && i < 8; i++) {
-			if (fStatSurfaces[i] == 0 || fStatSurfaces[i] == sid) {
-				fStatSurfaces[i] = sid;
+	int mdpBufIdx = -1;
+	if (directScanout) {
+		if (!fGraphics) {
+			fGraphics = true;
+			PE_initialize_console(NULL, kPEGraphicsMode);
+		}
+		layers = 1u;
+		uint32_t sid0 = swapWord(swap, SWAP_SURFACE(0));
+		for (unsigned i = 0; sid0 != 0 && i < 8; i++) {
+			if (fStatSurfaces[i] == 0 || fStatSurfaces[i] == sid0) {
+				fStatSurfaces[i] = sid0;
 				break;
 			}
 		}
-		if (sid == 0) {
-			/* the bottom layer taken away: nothing is shown, the screen is black */
-			if (layer == 0 && (set & 1) && fGraphics) {
-				for (uint32_t y = 0; y < fPanelHeight; y++) {
-					bzero(fBase + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4);
+		if (fMdpHeldPrev != NULL) {
+			MiniIOSurfaceDrop(fMdpHeldPrev);
+		}
+		fMdpHeldPrev = fMdpHeldCurr;
+		fMdpHeldCurr = MiniIOSurfaceCopy(directSurf->sid);
+		mdp5Flip(directPhys, directSurf->info.bytesPerRow, directSurf->pixels());
+		fMdpPending = 0; /* mark pending so mdp5PollLatch tracks hardware VSYNC latches */
+		fMdpDirectFlips++;
+		gShownSurface = sid0;
+	} else {
+		if (fMdpActive && !fMdpDirectOnly) {
+			/* Pick a guaranteed off-screen buffer (neither scanning nor pending VSYNC): zero wait, zero tearing. */
+			for (int i = 0; i < 3; i++) {
+				if (i != fMdpScanning && i != fMdpPending) {
+					mdpBufIdx = i;
+					break;
 				}
 			}
-			continue;
-		}
-		memcpy(src, swap + SWAP_SOURCE(layer), sizeof(src));
-		memcpy(dst, swap + SWAP_DEST(layer), sizeof(dst));
-		s = surfaces[layer];
-		if (report) {
-			IOLog("MiniIOMobileFramebuffer: swap %u layer %u: surface %u%s (%ux%u '%c%c%c%c') "
-			    "from %d,%d %dx%d to %d,%d %dx%d, layers set 0x%x\n", swapWord(swap, SWAP_ID), layer, sid,
-			    s ? "" : " MISSING", s ? s->info.width : 0, s ? s->info.height : 0,
-			    s ? (int) (s->info.pixelFormat >> 24 & 0xff) : '?', s ? (int) (s->info.pixelFormat >> 16 & 0xff) : '?',
-			    s ? (int) (s->info.pixelFormat >> 8 & 0xff) : '?', s ? (int) (s->info.pixelFormat & 0xff) : '?',
-			    src[0], src[1], src[2], src[3], dst[0], dst[1], dst[2], dst[3], set);
-		}
-		if (s == NULL) {
-			continue;
-		}
-		if (s->info.bytesPerElement == 4 && s->info.planeCount == 0) {
-			if (!fGraphics) {
-				/* the first picture: the kernel's text console must stop drawing over it */
-				fGraphics = true;
-				PE_initialize_console(NULL, kPEGraphicsMode);
+			if (mdpBufIdx < 0) {
+				mdpBufIdx = (fMdpScanning + 1) % 3;
 			}
-			drawLayer(s, src, dst);
-			if (layer == 0) {
-				recorded = s;   /* (recorded once the frame is in the panel's memory: see below) */
-				gShownSurface = sid;
+			fBase = fMdpVa[mdpBufIdx];
+		} else if (fMdpDirectOnly) {
+			fBase = fMdpBootVa;
+		}
+		for (unsigned layer = 0; layer < SWAP_LAYERS; layer++) {
+			uint32_t sid = swapWord(swap, SWAP_SURFACE(layer));
+			int32_t src[4], dst[4];
+			MiniIOSurface * s;
+
+			layers |= sid != 0 ? 1u << layer : 0;
+			/* the frames' surfaces: is it a few, in turn? */
+			for (unsigned i = 0; layer == 0 && sid != 0 && i < 8; i++) {
+				if (fStatSurfaces[i] == 0 || fStatSurfaces[i] == sid) {
+					fStatSurfaces[i] = sid;
+					break;
+				}
 			}
+			if (sid == 0) {
+				/* the bottom layer taken away: nothing is shown, the screen is black */
+				if (layer == 0 && (set & 1) && fGraphics) {
+					for (uint32_t y = 0; y < fPanelHeight; y++) {
+						bzero(fBase + (size_t) y * fRowBytes, (size_t) fPanelWidth * 4);
+					}
+				}
+				continue;
+			}
+			memcpy(src, swap + SWAP_SOURCE(layer), sizeof(src));
+			memcpy(dst, swap + SWAP_DEST(layer), sizeof(dst));
+			s = surfaces[layer];
+			if (report) {
+				IOLog("MiniIOMobileFramebuffer: swap %u layer %u: surface %u%s (%ux%u '%c%c%c%c') "
+				    "from %d,%d %dx%d to %d,%d %dx%d, layers set 0x%x\n", swapWord(swap, SWAP_ID), layer, sid,
+				    s ? "" : " MISSING", s ? s->info.width : 0, s ? s->info.height : 0,
+				    s ? (int) (s->info.pixelFormat >> 24 & 0xff) : '?', s ? (int) (s->info.pixelFormat >> 16 & 0xff) : '?',
+				    s ? (int) (s->info.pixelFormat >> 8 & 0xff) : '?', s ? (int) (s->info.pixelFormat & 0xff) : '?',
+				    src[0], src[1], src[2], src[3], dst[0], dst[1], dst[2], dst[3], set);
+			}
+			if (s == NULL) {
+				continue;
+			}
+			if (s->info.bytesPerElement == 4 && s->info.planeCount == 0) {
+				if (!fGraphics) {
+					/* the first picture: the kernel's text console must stop drawing over it */
+					fGraphics = true;
+					PE_initialize_console(NULL, kPEGraphicsMode);
+				}
+				drawLayer(s, src, dst);
+				if (layer == 0) {
+					recorded = s;   /* (recorded once the frame is in the panel's memory: see below) */
+					gShownSurface = sid;
+				}
+			}
+		}
+		if (mdpBufIdx >= 0) {
+			if (fMdpHeldPrev != NULL) {
+				MiniIOSurfaceDrop(fMdpHeldPrev);
+				fMdpHeldPrev = NULL;
+			}
+			if (fMdpHeldCurr != NULL) {
+				fMdpHeldPrev = fMdpHeldCurr;
+				fMdpHeldCurr = NULL;
+			}
+			mdp5Flip(fMdpPa[mdpBufIdx], fRowBytes, fMdpVa[mdpBufIdx]);
+			fMdpPending = mdpBufIdx;
+			fMdpBufFlips++;
+		} else if (fMdpDirectOnly) {
+			mdp5Flip(fMdpBootPhys, fMdpBootStride, fMdpBootVa);
+			fMdpPending = 0;
+			fMdpBufFlips++;
 		}
 	}
 	drawn = mach_absolute_time();
@@ -1602,6 +1934,10 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
 		    waiting / fStatFrames / NSEC_PER_USEC, fStatOnBeat, fStatOnBeat ? beat / fStatOnBeat / NSEC_PER_USEC : 0,
 		    fStatHeld, fStatLost, fStatSwapsLate, fStatSettled, fStatScansMissed, fStatScans);
 		fStatScans = fStatScansMissed = 0;
+		if (fMdpActive) {
+			IOLog("MiniIOMobileFramebuffer: mdp5 scanout flips: direct=%u triplebuf=%u latched=%u\n",
+			    fMdpDirectFlips, fMdpBufFlips, fMdpLatched);
+		}
 		if (fBeamIntf != 0) {
 			char shares[8 * 24] = "";
 			size_t at = 0;

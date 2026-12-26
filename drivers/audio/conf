@@ -11,6 +11,10 @@ driver ADSP
 	help    the audio DSP started and linked (adsp=1, adsp_step=N); the battery's state comes through it too.
 	help    Needs the DSP's firmware from the phone (fw-audio/)
 
+driver SDM660_AUDIO
+	file    bsd/dev/hakios.sdm660_audio.c
+	help    Qualcomm SDM660 ADSP + TI TAS2557 speaker amp + BT UART probe for Xiaomi Mi A2 (sdm660_audio=N)
+
 driver SPEAKER
 	file    bsd/dev/hakios.speaker.c
 	help    the two speaker amplifiers on I2C, and their watch of temperature and battery

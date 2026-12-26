@@ -124,3 +124,18 @@ __pycache__/
 
 # Android platform-tools for xl on a Mac (tools/macos-bin/README.md): not part of the repository
 /tools/macos-bin/platform-tools
+
+# Large test images & archives
+*.img
+*.iso
+*.ipsw
+*.dmg
+*.tar*
+*.zip
+*.7z
+
+# Local Apple binaries / caches / build artifacts
+apple-blobs/
+dyld_shared_cache*
+build/
+out/

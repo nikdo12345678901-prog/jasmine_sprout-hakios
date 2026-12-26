@@ -11,4 +11,10 @@ MiniIOSurfaceDrawn(__unused MiniIOSurface * surface, __unused uint64_t milliseco
 {
 	return true;
 }
+
+bool
+MiniIOSurfaceWaitGPU(__unused MiniIOSurface * surface, __unused uint64_t milliseconds)
+{
+	return true;
+}
 #endif

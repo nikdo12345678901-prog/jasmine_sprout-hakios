@@ -114,6 +114,10 @@ public:
 	 */
 	IOMemoryDescriptor *            client;
 	IOMemoryMap *                   clientMap;
+	IOMemoryDescriptor *            directMem;      /* mdp_direct=1: zero-copy physical cont_splash slot */
+	IOMemoryMap *                   directMap;
+	uint32_t                        directPhys;
+	int8_t                          directSlot;
 	task_t                          clientTask;     /* whose memory it is (not held: only compared) */
 	mach_vm_address_t               clientAddress;  /* ... and where it is there */
 	uint8_t *                       kpixels;        /* where the pixel memory starts in the kernel, either way */
@@ -148,6 +152,7 @@ public:
 	{
 		return kpixels + info.offset;
 	}
+	uint32_t pixelsPhys32(void) const;
 	void updateValuesState(void);
 };
 
@@ -165,6 +170,7 @@ void            MiniIOSurfaceCost(uint32_t * made, uint64_t * making, uint32_t *
 void            MiniIOSurfaceClearKept(void);
 /* Wait, for so many milliseconds at most, until the GPU is done with a surface's pixels (hakios.gpu.cpp). */
 bool            MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds);
+bool            MiniIOSurfaceWaitGPU(MiniIOSurface * surface, uint64_t milliseconds);
 MiniIOSurface * MiniIOSurfaceCreateSimple(uint32_t width, uint32_t height, uint32_t pixelFormat);
 void            MiniIOSurfaceDrop(MiniIOSurface * surface);
 /* A Mach send right for the surface in the task (what IOSurfaceCreateMachPort gives); 0 on failure. */

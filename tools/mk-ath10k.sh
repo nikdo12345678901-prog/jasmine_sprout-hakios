@@ -59,7 +59,7 @@ compile() {
 	$CC $CFLAGS "$@" -MMD -MF "$obj.d" -c "$src" -o "$obj" 2> "$obj.err" || rm -f "$obj"
 }
 
-for f in $DRIVER; do compile src/ath10k/$f.c obj/ath10k_$f.o $DFLAGS & done
+for f in $DRIVER; do compile src/ath10k/$f.c obj/ath10k_$f.o $DFLAGS -Dlinuxkpi_ieee80211_rx=ath10k_lx_rx & done
 for f in $LX_SHARED; do compile "$W/src/$f.c" obj/lx_$f.o $DFLAGS -I"$W/src" & done
 compile "$W10/src/lx_bus_ath10k.c" obj/lx_bus_ath10k.o $DFLAGS -I"$W/src" &
 wait

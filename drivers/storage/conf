@@ -18,6 +18,11 @@ driver UFS
 	help    driven from the kernel (ufs_native=). THE ONLY CODE OF THE KERNEL THAT MAY WRITE TO THE PHONE
 	help    (ufs_write=1, the partition `darwin` only): see tools/provenance.allow
 
+driver SDM660_EMMC
+	file    bsd/dev/hakios.sdhci_msm.c
+	help    Qualcomm SDM660 eMMC host controller (sdhci-msm-v5 @ 0x0c0c4000, Xiaomi Mi A2): read-only GPT
+	help    partitions as /dev/emmc_NAME (emmc=1, emmc=2)
+
 driver VIRTIO_BLK
 	file    bsd/dev/hakios.virtio_blk.c
 	help    a disk image of the host as /dev/rvblk0 (virtio_blk=1). QEMU only

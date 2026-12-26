@@ -582,6 +582,29 @@ lx_snoc_poll_thread(void *arg)
 	lx_os_unlock();
 }
 
+static void
+lx_strip_txbf(struct ath10k *ar)
+{
+	/* WCN3990 WLAN.HL.1.0.1 crashes in wlan_txbf.c (PC=0xb00c8760) if ath10k sends
+	 * WMI_TLV_VDEV_PARAM_TXBF before WMI_VDEV_UP. ath10k_wmi_event_service_ready_work()
+	 * reloads ar->vht_cap_info on every WLAN_MODE(MISSION), so clear the 4 beamforming
+	 * bits whenever they reappear (80 MHz VHT 802.11ac still works). */
+	const u32 txbf_mask = IEEE80211_VHT_CAP_SU_BEAMFORMEE_CAPABLE |
+	                      IEEE80211_VHT_CAP_MU_BEAMFORMEE_CAPABLE |
+	                      IEEE80211_VHT_CAP_SU_BEAMFORMER_CAPABLE |
+	                      IEEE80211_VHT_CAP_MU_BEAMFORMER_CAPABLE;
+	if (ar == NULL) {
+		return;
+	}
+	if (ar->vht_cap_info & txbf_mask) {
+		ar->vht_cap_info &= ~txbf_mask;
+	}
+	if (ar->hw && ar->hw->wiphy && ar->hw->wiphy->bands[NL80211_BAND_5GHZ] &&
+	    (ar->hw->wiphy->bands[NL80211_BAND_5GHZ]->vht_cap.cap & txbf_mask)) {
+		ar->hw->wiphy->bands[NL80211_BAND_5GHZ]->vht_cap.cap &= ~txbf_mask;
+	}
+}
+
 static int
 lx_snoc_hif_tx_sg(struct ath10k *ar, u8 pipe_id, struct ath10k_hif_sg_item *items, int n_items)
 {
@@ -589,6 +612,8 @@ lx_snoc_hif_tx_sg(struct ath10k *ar, u8 pipe_id, struct ath10k_hif_sg_item *item
 	struct ath10k_ce *ce = ath10k_ce_priv(ar);
 	struct ath10k_ce_pipe *ce_pipe = snoc->pipes[pipe_id].ce_hdl;
 	int err, i;
+
+	lx_strip_txbf(ar);
 
 	spin_lock_bh(&ce->ce_lock);
 	for (i = 0; i < n_items - 1; i++) {
@@ -793,6 +818,43 @@ static const struct ath10k_hif_ops lx_snoc_hif_ops = {
 	.set_target_log_mode     = lx_snoc_hif_set_target_log_mode,
 };
 
+/* ---- Management RX filter (deduplicate late/retried 802.11 Auth responses) ---- */
+
+extern void linuxkpi_ieee80211_rx(struct ieee80211_hw *, struct sk_buff *,
+    struct ieee80211_sta *, struct napi_struct *, struct list_head *);
+
+void
+ath10k_lx_rx(struct ieee80211_hw *hw, struct sk_buff *skb,
+    struct ieee80211_sta *sta, struct napi_struct *napi, struct list_head *list)
+{
+	static uint8_t last_auth_ta[6];
+	static unsigned long long last_auth_ns;
+	const uint8_t *f = skb->data;
+
+	if (hw != NULL) {
+		lx_strip_txbf(hw->priv);
+	}
+	if (skb->len >= 30 && f[0] == 0xb0) {
+		unsigned step = f[26] | ((unsigned)f[27] << 8);
+		unsigned status = f[28] | ((unsigned)f[29] << 8);
+		if (step == 2 && status == 0) {
+			unsigned long long now = lx_os_nanoseconds();
+			if (last_auth_ns != 0 && now - last_auth_ns < 1500000000ULL &&
+			    memcmp(last_auth_ta, f + 10, 6) == 0) {
+				/* Late/retransmitted Auth-accept would confuse lx_80211 while waiting for Assoc-resp. */
+				dev_kfree_skb_any(skb);
+				return;
+			}
+			memcpy(last_auth_ta, f + 10, 6);
+			last_auth_ns = now;
+		}
+	} else if (skb->len >= 26 && (f[0] == 0x10 || f[0] == 0xc0 || f[0] == 0xa0)) {
+		/* Assoc response, deauth, or disassoc: allow immediate re-authentication. */
+		last_auth_ns = 0;
+	}
+	linuxkpi_ieee80211_rx(hw, skb, sta, napi, list);
+}
+
 /* ---- Exported entries for drivers/wifi/hakios.lx.c ---- */
 
 static struct ath10k *volatile g_driver;
@@ -883,19 +945,7 @@ lx_start(void)
 	    ar->mac_addr[0], ar->mac_addr[1], ar->mac_addr[2], ar->mac_addr[3], ar->mac_addr[4], ar->mac_addr[5],
 	    snoc->poll_cycles, snoc->rx_pkts, snoc->tx_pkts);
 
-	/* WCN3990 WLAN.HL.1.0.1 crashes in wlan_txbf.c (PC=0xb00c8760) if ath10k_bss_assoc()
-	 * sends WMI_TLV_VDEV_PARAM_TXBF before WMI_VDEV_UP. Strip SU/MU beamforming caps so
-	 * ath10k_mac_vif_recalc_txbf() skips that WMI param cleanly (80 MHz VHT still works). */
-	{
-		const u32 txbf_mask = IEEE80211_VHT_CAP_SU_BEAMFORMEE_CAPABLE |
-		                      IEEE80211_VHT_CAP_MU_BEAMFORMEE_CAPABLE |
-		                      IEEE80211_VHT_CAP_SU_BEAMFORMER_CAPABLE |
-		                      IEEE80211_VHT_CAP_MU_BEAMFORMER_CAPABLE;
-		ar->vht_cap_info &= ~txbf_mask;
-		if (ar->hw && ar->hw->wiphy && ar->hw->wiphy->bands[NL80211_BAND_5GHZ]) {
-			ar->hw->wiphy->bands[NL80211_BAND_5GHZ]->vht_cap.cap &= ~txbf_mask;
-		}
-	}
+	lx_strip_txbf(ar);
 
 	g_driver = ar;
 	if (lx_os_option("wifi_station")) {
